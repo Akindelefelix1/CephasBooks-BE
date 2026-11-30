@@ -11,7 +11,7 @@ import { CreditNoteDto, CreateQuotationDto, PaymentDto } from './dto/sales.dto.t
 import { assertBranch } from '../../common/branch-scope.ts';
 import { postAutomaticJournal, reverseAutomaticJournal } from '../../common/automatic-accounting.ts';
 import { lockCustomerCredit } from '../customers/customer-credit.ts';
-import { addPaymentTermDays } from '../../common/payment-terms.ts';
+import { addPaymentTermDays, paymentTermLabel } from '../../common/payment-terms.ts';
 @Injectable()
 export class SalesService {
   constructor(
@@ -293,6 +293,8 @@ export class SalesService {
           currency: quote.currency,
           issueDate: new Date(),
           dueDate: addPaymentTermDays(new Date(), quote.customer.paymentTermsDays),
+          paymentTerms: paymentTermLabel(quote.customer.paymentTermsDays),
+          paymentTermsDays: quote.customer.paymentTermsDays,
           subtotal: quote.subtotal,
           taxTotal: quote.taxTotal,
           total: quote.total,

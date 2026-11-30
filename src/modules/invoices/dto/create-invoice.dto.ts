@@ -40,8 +40,12 @@ export class CreateInvoiceDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(1000) creditLimitOverrideReason?: string;
   @ApiPropertyOptional() @IsOptional() @IsISO4217CurrencyCode() currency?: string;
   @ApiProperty() @IsDateString() issueDate!: string;
-  @ApiPropertyOptional({ description: 'If omitted, calculated from the customer payment terms.' })
+  @ApiPropertyOptional({ description: 'Calculated from the selected invoice terms, or customer terms when omitted.' })
   @IsOptional() @IsDateString() dueDate?: string;
+  @ApiPropertyOptional({ description: 'Invoice payment terms label, including a custom arrangement.' })
+  @IsOptional() @IsString() @MaxLength(120) paymentTerms?: string;
+  @ApiPropertyOptional({ description: 'Calendar days until due; must match a preset term when one is selected.' })
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(3650) paymentTermsDays?: number;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(2000) notes?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(1000) shippingAddress?: string;
   @ApiPropertyOptional({ default: 0 })

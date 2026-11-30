@@ -983,32 +983,34 @@ model CustomerCreditOverrideApproval {
 }
 
 model Invoice {
-  id              String            @id @default(uuid()) @db.Uuid
-  organizationId  String            @db.Uuid
-  branchId        String?           @db.Uuid
-  projectId       String?           @db.Uuid
-  customerId      String            @db.Uuid
-  number          String
-  status          InvoiceStatus     @default(DRAFT)
-  currency        String            @default("NGN") @db.Char(3)
-  issueDate       DateTime          @db.Date
-  dueDate         DateTime          @db.Date
-  subtotal        Decimal           @db.Decimal(19, 4)
-  taxTotal        Decimal           @default(0) @db.Decimal(19, 4)
-  shippingAmount  Decimal           @default(0) @db.Decimal(19, 4)
-  total           Decimal           @db.Decimal(19, 4)
-  paidAmount      Decimal           @default(0) @db.Decimal(19, 4)
-  creditedAmount  Decimal           @default(0) @db.Decimal(19, 4)
-  notes           String?
-  shippingAddress String?
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @updatedAt
-  organization    Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  project         Project?          @relation(fields: [projectId], references: [id], onDelete: SetNull)
-  customer        Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  items           InvoiceItem[]
-  payments        PaymentReceived[]
-  creditNotes     CreditNote[]
+  id               String            @id @default(uuid()) @db.Uuid
+  organizationId   String            @db.Uuid
+  branchId         String?           @db.Uuid
+  projectId        String?           @db.Uuid
+  customerId       String            @db.Uuid
+  number           String
+  status           InvoiceStatus     @default(DRAFT)
+  currency         String            @default("NGN") @db.Char(3)
+  issueDate        DateTime          @db.Date
+  dueDate          DateTime          @db.Date
+  paymentTerms     String            @default("Net 30") @db.VarChar(120)
+  paymentTermsDays Int               @default(30)
+  subtotal         Decimal           @db.Decimal(19, 4)
+  taxTotal         Decimal           @default(0) @db.Decimal(19, 4)
+  shippingAmount   Decimal           @default(0) @db.Decimal(19, 4)
+  total            Decimal           @db.Decimal(19, 4)
+  paidAmount       Decimal           @default(0) @db.Decimal(19, 4)
+  creditedAmount   Decimal           @default(0) @db.Decimal(19, 4)
+  notes            String?
+  shippingAddress  String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  project          Project?          @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  customer         Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  items            InvoiceItem[]
+  payments         PaymentReceived[]
+  creditNotes      CreditNote[]
 
   @@unique([organizationId, number])
   @@index([organizationId, status])

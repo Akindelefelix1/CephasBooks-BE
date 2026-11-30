@@ -7,7 +7,12 @@ import { MailService } from '../mail/mail.service.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
 import { postAutomaticJournal } from '../../common/automatic-accounting.ts';
 import { customerCreditExposure, lockCustomerCredit, requireCreditOverride } from '../customers/customer-credit.ts';
-import { addPaymentTermDays } from '../../common/payment-terms.ts';
+import {
+  addPaymentTermDays,
+  calendarDaysBetween,
+  invoicePaymentTermDays,
+  paymentTermLabel,
+} from '../../common/payment-terms.ts';
 
 @Injectable()
 export class InvoicesService {
@@ -68,13 +73,27 @@ export class InvoicesService {
     if (!customer) throw new BadRequestException('Customer does not belong to this organization');
     if (dto.projectId && !(await this.prisma.project.findFirst({ where: { id: dto.projectId, organizationId } })))
       throw new BadRequestException('Project does not belong to this organization');
-    if (dto.dueDate && dto.dueDate.slice(0, 10) < dto.issueDate.slice(0, 10))
-      throw new BadRequestException('Due date cannot be before issue date');
-    // Keep the submitted due-date snapshot stable for offline-created invoices;
-    // callers that omit it still get the customer terms calculated here.
-    const dueDate = dto.dueDate
-      ? new Date(dto.dueDate)
-      : addPaymentTermDays(dto.issueDate, customer.paymentTermsDays);
+    const hasPaymentTerms = dto.paymentTerms !== undefined || dto.paymentTermsDays !== undefined;
+    if (hasPaymentTerms && (dto.paymentTerms === undefined || dto.paymentTermsDays === undefined))
+      throw new BadRequestException('Payment term label and due days must be provided together');
+    const paymentTerms = hasPaymentTerms ? dto.paymentTerms!.trim() : undefined;
+    const paymentTermsDays = hasPaymentTerms
+      ? dto.paymentTermsDays!
+      : dto.dueDate
+        ? calendarDaysBetween(dto.issueDate, dto.dueDate)
+        : customer.paymentTermsDays;
+    if (!Number.isInteger(paymentTermsDays) || paymentTermsDays < 0 || paymentTermsDays > 3650)
+      throw new BadRequestException('Payment terms must be between 0 and 3650 calendar days');
+    if (hasPaymentTerms && !paymentTerms)
+      throw new BadRequestException('Payment terms cannot be empty');
+    const presetDays = paymentTerms ? invoicePaymentTermDays(paymentTerms) : undefined;
+    if (presetDays !== undefined && presetDays !== paymentTermsDays)
+      throw new BadRequestException('The selected payment term does not match its due period');
+    const expectedDueDate = addPaymentTermDays(dto.issueDate, paymentTermsDays);
+    if (dto.dueDate && dto.dueDate.slice(0, 10) !== expectedDueDate.toISOString().slice(0, 10) && hasPaymentTerms)
+      throw new BadRequestException('Due date must match the selected payment terms');
+    const dueDate = dto.dueDate && !hasPaymentTerms ? new Date(dto.dueDate) : expectedDueDate;
+    const savedPaymentTerms = paymentTerms ?? paymentTermLabel(paymentTermsDays);
     const taxRateIds = [...new Set(dto.items.flatMap((item) => item.taxRateId ? [item.taxRateId] : []))];
     const configuredRates = taxRateIds.length
       ? await this.prisma.taxRate.findMany({ where: { organizationId, id: { in: taxRateIds } } })
@@ -135,6 +154,8 @@ export class InvoicesService {
         currency,
         issueDate: new Date(dto.issueDate),
         dueDate,
+        paymentTerms: savedPaymentTerms,
+        paymentTermsDays,
         notes: dto.notes,
         shippingAddress: dto.shippingAddress,
         shippingAmount,
@@ -288,7 +309,7 @@ export class InvoicesService {
     await this.mail?.send({
       to: invoice.customer.email!,
       subject: `Invoice ${invoice.number} and account statement from ${invoice.organization.name}`,
-      html: `<main style="max-width:900px;margin:auto;padding:32px;font-family:Arial,sans-serif;color:#20242c;border-top:8px solid #ff8500"><h1 style="margin:0">Invoice</h1><p>${escapeHtml(invoice.organization.name)}</p><p><strong>Invoice no.</strong> ${escapeHtml(invoice.number)}<br><strong>Due date:</strong> ${invoice.dueDate.toLocaleDateString('en-NG')}</p><p><strong>Bill to:</strong> ${escapeHtml(invoice.customer.displayName)}${invoice.shippingAddress ? `<br><strong>Ship to:</strong> ${escapeHtml(invoice.shippingAddress)}` : ''}</p><table width="100%" cellspacing="0" cellpadding="10" style="border-collapse:collapse;background:#fff"><thead style="background:#f3f4f6"><tr><th align="left">Product/service</th><th align="left">Description</th><th>Qty</th><th align="right">Unit price</th><th>Tax</th><th align="right">Tax amount</th><th align="right">Amount</th></tr></thead><tbody>${rows}</tbody></table><p style="text-align:right">Subtotal: ${money.format(Number(invoice.subtotal))}<br>Tax: ${money.format(Number(invoice.taxTotal))}<br>Shipping: ${money.format(Number(invoice.shippingAmount))}</p><p style="text-align:right;font-size:18px"><strong>Total: ${money.format(Number(invoice.total))}</strong></p><p>${escapeHtml(invoice.notes || 'Thank you for your business.')}</p><hr style="margin:32px 0;border:0;border-top:1px solid #ddd"><h2>Customer statement</h2><p>Account activity and outstanding balances for ${escapeHtml(invoice.customer.displayName)}.</p><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Invoice</th><th align="left">Date</th><th align="left">Due</th><th align="left">Status</th><th align="right">Total</th><th align="right">Paid</th><th align="right">Credits</th><th align="right">Balance</th></tr></thead><tbody>${statementRows}</tbody></table></div><p style="text-align:right;font-size:18px"><strong>Outstanding balance: ${money.format(Number(outstanding))}</strong></p><h3>Payments received</h3><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Date</th><th align="left">Reference</th><th align="left">Invoice number</th><th align="left">Method</th><th align="right">Amount</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="5">No payments recorded.</td></tr>'}</tbody></table></div></main>`,
+      html: `<main style="max-width:900px;margin:auto;padding:32px;font-family:Arial,sans-serif;color:#20242c;border-top:8px solid #ff8500"><h1 style="margin:0">Invoice</h1><p>${escapeHtml(invoice.organization.name)}</p><p><strong>Invoice no.</strong> ${escapeHtml(invoice.number)}<br><strong>Payment terms:</strong> ${escapeHtml(invoice.paymentTerms)}<br><strong>Due date:</strong> ${invoice.dueDate.toLocaleDateString('en-NG')}</p><p><strong>Bill to:</strong> ${escapeHtml(invoice.customer.displayName)}${invoice.shippingAddress ? `<br><strong>Ship to:</strong> ${escapeHtml(invoice.shippingAddress)}` : ''}</p><table width="100%" cellspacing="0" cellpadding="10" style="border-collapse:collapse;background:#fff"><thead style="background:#f3f4f6"><tr><th align="left">Product/service</th><th align="left">Description</th><th>Qty</th><th align="right">Unit price</th><th>Tax</th><th align="right">Tax amount</th><th align="right">Amount</th></tr></thead><tbody>${rows}</tbody></table><p style="text-align:right">Subtotal: ${money.format(Number(invoice.subtotal))}<br>Tax: ${money.format(Number(invoice.taxTotal))}<br>Shipping: ${money.format(Number(invoice.shippingAmount))}</p><p style="text-align:right;font-size:18px"><strong>Total: ${money.format(Number(invoice.total))}</strong></p><p>${escapeHtml(invoice.notes || 'Thank you for your business.')}</p><hr style="margin:32px 0;border:0;border-top:1px solid #ddd"><h2>Customer statement</h2><p>Account activity and outstanding balances for ${escapeHtml(invoice.customer.displayName)}.</p><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Invoice</th><th align="left">Date</th><th align="left">Due</th><th align="left">Status</th><th align="right">Total</th><th align="right">Paid</th><th align="right">Credits</th><th align="right">Balance</th></tr></thead><tbody>${statementRows}</tbody></table></div><p style="text-align:right;font-size:18px"><strong>Outstanding balance: ${money.format(Number(outstanding))}</strong></p><h3>Payments received</h3><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Date</th><th align="left">Reference</th><th align="left">Invoice number</th><th align="left">Method</th><th align="right">Amount</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="5">No payments recorded.</td></tr>'}</tbody></table></div></main>`,
     });
 
     return { sent: true };
