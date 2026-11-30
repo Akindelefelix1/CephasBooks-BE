@@ -1169,7 +1169,65 @@ export class OrganizationsService {
       data.baseCurrency = values.baseCurrency.toUpperCase();
     }
     if (step === 'tax' && typeof values.taxCountry === 'string') {
+      if (values.taxCountry !== 'Nigeria' && values.salesVatRate !== 'Configure after setup')
+        throw new BadRequestException('Configure the verified sales tax rate after selecting the company tax jurisdiction');
       data.countryCode = COUNTRY_CODES[values.taxCountry];
+      data.taxJurisdiction = typeof values.taxJurisdiction === 'string'
+        ? values.taxJurisdiction.trim().replace(/\s+/g, ' ') || null
+        : undefined;
+      return this.prisma.$transaction(async (tx) => {
+        const updated = await tx.organization.update({
+          where: { id: organizationId },
+          data,
+          select: { onboardingData: true, onboardingStep: true, onboardingCompletedAt: true },
+        });
+        if (values.taxCountry === 'Nigeria') {
+          const defaults = [
+            { name: 'Standard VAT', rate: 7.5, description: 'Nigeria standard VAT treatment.' },
+            { name: 'Zero-Rated', rate: 0, description: 'Nigeria zero-rated VAT treatment.' },
+            { name: 'Tax Exempt', rate: 0, description: 'Nigeria VAT-exempt treatment.' },
+          ];
+          for (const rate of defaults) {
+            await tx.taxRate.upsert({
+              where: { organizationId_name: { organizationId, name: rate.name } },
+              create: {
+                ...rate,
+                organizationId,
+                countryCode: 'NG',
+                isDefault: false,
+                effectiveFrom: new Date(new Date().toISOString().slice(0, 10)),
+              },
+              update: {},
+            });
+          }
+          const selectedDefault = values.vatRegistered === 'Yes'
+            ? values.salesVatRate === '7.5%'
+              ? 'Standard VAT'
+              : values.salesVatRate === '0%'
+                ? 'Zero-Rated'
+                : values.salesVatRate === 'Exempt'
+                  ? 'Tax Exempt'
+                  : null
+            : null;
+          await tx.taxRate.updateMany({
+            where: { organizationId, countryCode: 'NG', jurisdiction: null, isDefault: true },
+            data: { isDefault: false },
+          });
+          if (selectedDefault) {
+            await tx.taxRate.updateMany({
+              where: {
+                organizationId,
+                countryCode: 'NG',
+                jurisdiction: null,
+                name: selectedDefault,
+                isActive: true,
+              },
+              data: { isDefault: true },
+            });
+          }
+        }
+        return updated;
+      });
     }
 
     return this.prisma.organization.update({

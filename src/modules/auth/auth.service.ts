@@ -61,6 +61,37 @@ export class AuthService {
         const organization = await tx.organization.create({
           data: { name: dto.organizationName.trim(), slug },
         });
+        const effectiveFrom = new Date();
+        effectiveFrom.setUTCHours(0, 0, 0, 0);
+        await tx.taxRate.createMany({
+          data: [
+            {
+              organizationId: organization.id,
+              countryCode: 'NG',
+              name: 'Standard VAT',
+              rate: 7.5,
+              description: 'Nigeria standard VAT treatment.',
+              isDefault: true,
+              effectiveFrom,
+            },
+            {
+              organizationId: organization.id,
+              countryCode: 'NG',
+              name: 'Zero-Rated',
+              rate: 0,
+              description: 'Nigeria zero-rated VAT treatment.',
+              effectiveFrom,
+            },
+            {
+              organizationId: organization.id,
+              countryCode: 'NG',
+              name: 'Tax Exempt',
+              rate: 0,
+              description: 'Nigeria VAT-exempt treatment.',
+              effectiveFrom,
+            },
+          ],
+        });
         await tx.membership.create({
           data: { userId: user.id, organizationId: organization.id, role: Role.OWNER },
         });

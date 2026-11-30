@@ -628,6 +628,18 @@ describe('OperationsService', () => {
     expect(update).not.toHaveBeenCalled();
   });
 
+  it('preserves revision history in the full tax-rate listing', async () => {
+    const rates = [{ id: 'tax-rate', revisions: [{ id: 'revision' }] }];
+    const service = new OperationsService({
+      organization: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ countryCode: 'NG', taxJurisdiction: null }),
+      },
+      taxRate: { findMany: jest.fn().mockResolvedValue(rates) },
+    } as never);
+
+    await expect(service.taxRates('org-a', true)).resolves.toEqual(rates);
+  });
+
   it('normalizes project dates and tasks before writing them with Prisma', async () => {
     const create = jest.fn().mockImplementation((request) => Promise.resolve(request));
     const service = new OperationsService({ project: { create } } as never);

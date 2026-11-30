@@ -200,6 +200,8 @@ export class OfflineService {
       load('inventory.view', '/operations/products-page?', () => operations.productsPage(org, {})),
       load('inventory.view', '/operations/product-categories', () => operations.categories(org)),
       loadAny(['inventory.view', 'sales.view'], '/operations/tax-rates', () => operations.taxRates(org)),
+      loadAny(['inventory.view', 'sales.view'], '/operations/tax-rates?includeInactive=true', () => operations.taxRates(org, true)),
+      loadAny(['inventory.view', 'sales.view'], '/operations/tax-configuration', () => operations.taxConfiguration(org)),
       loadAny(['inventory.view', 'sales.view'], '/operations/warehouses?', () => operations.warehouses(org, {})),
       load('inventory.view', '/operations/movements?', () => operations.movements(org, {})),
       load('inventory.view', '/operations/adjustments?', () => operations.adjustments(org, {})),

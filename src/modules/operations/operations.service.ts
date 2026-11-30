@@ -11,10 +11,20 @@ import type {
   ProjectDto,
   ProjectPlanDto,
   RestockDto,
+  TaxConfigurationDto,
   TaxRateDto,
+  TaxRateStatusDto,
   TransferDto,
   WarehouseDto,
 } from './dto/operations.dto.ts';
+import {
+  cleanTaxJurisdiction,
+  matchesTaxJurisdiction,
+  previousTaxDay,
+  taxDate,
+  taxDateString,
+  taxRateVersionAt,
+} from './tax-rate.utils.ts';
 
 @Injectable()
 export class OperationsService {
@@ -169,8 +179,14 @@ export class OperationsService {
         ...(q.category ? { category: { equals: q.category, mode: 'insensitive' } } : {}),
       },
       orderBy: { createdAt: 'desc' },
-      include: { taxRateSetting: { select: { id: true, name: true, rate: true, version: true, isActive: true } } },
+      include: { taxRateSetting: { include: { revisions: true } } },
     });
+    const organization = products.some((product) => product.taxRateSetting)
+      ? await this.db.organization.findUniqueOrThrow({
+        where: { id: org },
+        select: { countryCode: true, taxJurisdiction: true },
+      })
+      : null;
     const ids = products.map((x) => x.id);
     const movements = ids.length
       ? await this.db.stockMovement.findMany({
@@ -183,14 +199,26 @@ export class OperationsService {
         })
       : [];
     const stock = this.stockMap(movements);
-    const valuedProducts = products.map((product) => ({
-      ...product,
-      taxRate: product.taxRateSetting?.rate ?? product.taxRate,
-      taxRateVersion: product.taxRateSetting?.version ?? null,
-      taxRateName: product.taxRateSetting?.name ?? (Number(product.taxRate) > 0 ? 'Custom tax' : 'No tax'),
-      stockQuantity: stock.get(product.id) ?? new Prisma.Decimal(0),
-      stockValue: (stock.get(product.id) ?? new Prisma.Decimal(0)).mul(product.salePrice),
-    }));
+    const asOf = new Date();
+    const valuedProducts = products.map((product) => {
+      const { taxRateSetting, ...productData } = product;
+      const version = taxRateSetting
+        ? taxRateVersionAt(taxRateSetting, taxRateSetting.revisions, asOf)
+        : undefined;
+      const applicableVersion = version?.isActive &&
+        (!organization || matchesTaxJurisdiction(version, organization.countryCode, organization.taxJurisdiction))
+        ? version
+        : undefined;
+      return {
+        ...productData,
+        taxRateId: applicableVersion ? product.taxRateId : null,
+        taxRate: applicableVersion?.rate ?? (taxRateSetting ? new Prisma.Decimal(0) : product.taxRate),
+        taxRateVersion: applicableVersion?.version ?? null,
+        taxRateName: applicableVersion?.name ?? (taxRateSetting ? 'No tax' : Number(product.taxRate) > 0 ? 'Custom tax' : 'No tax'),
+        stockQuantity: stock.get(product.id) ?? new Prisma.Decimal(0),
+        stockValue: (stock.get(product.id) ?? new Prisma.Decimal(0)).mul(product.salePrice),
+      };
+    });
     if (q.status === 'low_stock')
       return valuedProducts.filter(
         (product) =>
@@ -332,11 +360,84 @@ export class OperationsService {
     });
   }
 
-  taxRates(org: string, includeInactive = false) {
-    return this.db.taxRate.findMany({
-      where: { organizationId: org, ...(includeInactive ? {} : { isActive: true }) },
+  async taxConfiguration(org: string) {
+    const organization = await this.db.organization.findUniqueOrThrow({
+      where: { id: org },
+      select: { countryCode: true, taxJurisdiction: true },
+    });
+    return organization;
+  }
+
+  async updateTaxConfiguration(org: string, dto: TaxConfigurationDto, actor: AuthUser) {
+    const jurisdiction = cleanTaxJurisdiction(dto.jurisdiction);
+    return this.db.$transaction(async (tx) => {
+      const current = await tx.organization.findUniqueOrThrow({
+        where: { id: org },
+        select: { countryCode: true, taxJurisdiction: true },
+      });
+      const updated = await tx.organization.update({
+        where: { id: org },
+        data: { taxJurisdiction: jurisdiction },
+        select: { countryCode: true, taxJurisdiction: true },
+      });
+      if (current.taxJurisdiction !== jurisdiction) {
+        await tx.auditLog.create({
+          data: {
+            organizationId: org,
+            actorId: actor.sub,
+            action: 'UPDATE',
+            entityType: 'OrganizationTaxConfiguration',
+            metadata: {
+              previous: { countryCode: current.countryCode, jurisdiction: current.taxJurisdiction },
+              next: { countryCode: updated.countryCode, jurisdiction: updated.taxJurisdiction },
+            },
+          },
+        });
+      }
+      return updated;
+    });
+  }
+
+  async taxRates(org: string, includeInactive = false, asOf?: string) {
+    const organization = await this.db.organization.findUniqueOrThrow({
+      where: { id: org },
+      select: { countryCode: true, taxJurisdiction: true },
+    });
+    const rates = await this.db.taxRate.findMany({
+      where: {
+        organizationId: org,
+        countryCode: organization.countryCode,
+      },
+      include: { revisions: true },
       orderBy: { name: 'asc' },
     });
+    if (includeInactive && !asOf)
+      return rates;
+    const date = asOf?.slice(0, 10) ?? new Date().toISOString().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || taxDateString(taxDate(date)) !== date)
+      throw new BadRequestException('Tax rates require a valid as-of date in YYYY-MM-DD format');
+    const effective = rates.flatMap((rate) => {
+      const version = taxRateVersionAt(rate, rate.revisions, date);
+      if (!version || !version.isActive ||
+        !matchesTaxJurisdiction(version, organization.countryCode, organization.taxJurisdiction))
+        return [];
+      return [{
+        ...rate,
+        ...version,
+        id: rate.id,
+        taxRateId: undefined,
+        revisions: undefined,
+      }];
+    });
+    const hasRegionalDefault = effective.some((rate) =>
+      rate.isDefault && rate.jurisdiction &&
+      organization.taxJurisdiction &&
+      rate.jurisdiction.trim().toLocaleLowerCase() === organization.taxJurisdiction.trim().toLocaleLowerCase(),
+    );
+    return effective.map((rate) => ({
+      ...rate,
+      isDefault: rate.isDefault && !(hasRegionalDefault && !rate.jurisdiction),
+    }));
   }
 
   async createTaxRate(org: string, dto: TaxRateDto, actor: AuthUser) {
@@ -344,8 +445,28 @@ export class OperationsService {
     if (!name) throw new BadRequestException('Tax rate name is required');
     try {
       return await this.db.$transaction(async (tx) => {
-        const row = await tx.taxRate.create({ data: { organizationId: org, name, rate: dto.rate, description: dto.description?.trim() || null } });
-        await tx.auditLog.create({ data: { organizationId: org, actorId: actor.sub, action: 'CREATE', entityType: 'TaxRate', entityId: row.id, metadata: { name, rate: dto.rate } } });
+        const organization = await tx.organization.findUniqueOrThrow({
+          where: { id: org },
+          select: { countryCode: true },
+        });
+        const effectiveFrom = this.taxEffectiveDate(dto.effectiveFrom);
+        const jurisdiction = cleanTaxJurisdiction(dto.jurisdiction);
+        const isDefault = dto.isDefault ?? false;
+        if (isDefault)
+          await this.clearDefaultRate(tx, org, organization.countryCode, jurisdiction, effectiveFrom, actor);
+        const row = await tx.taxRate.create({
+          data: {
+            organizationId: org,
+            countryCode: organization.countryCode,
+            jurisdiction,
+            name,
+            rate: dto.rate,
+            description: dto.description?.trim() || null,
+            isDefault,
+            effectiveFrom,
+          },
+        });
+        await tx.auditLog.create({ data: { organizationId: org, actorId: actor.sub, action: 'CREATE', entityType: 'TaxRate', entityId: row.id, metadata: { name, rate: dto.rate, jurisdiction, isDefault, effectiveFrom: taxDateString(effectiveFrom) } } });
         return row;
       });
     } catch (error) {
@@ -362,9 +483,30 @@ export class OperationsService {
         await tx.$queryRaw`SELECT "id" FROM "TaxRate" WHERE "id" = ${id}::uuid AND "organizationId" = ${org}::uuid FOR UPDATE`;
         const current = await tx.taxRate.findFirst({ where: { id, organizationId: org } });
         if (!current) throw new NotFoundException('Tax rate not found');
-        await tx.taxRateRevision.create({ data: { taxRateId: id, version: current.version, name: current.name, rate: current.rate } });
-        const updated = await tx.taxRate.update({ where: { id }, data: { name, rate: dto.rate, description: dto.description?.trim() || null, version: { increment: 1 } } });
-        await tx.auditLog.create({ data: { organizationId: org, actorId: actor.sub, action: 'UPDATE', entityType: 'TaxRate', entityId: id, metadata: { previous: { name: current.name, rate: current.rate.toString(), description: current.description, version: current.version }, next: { name, rate: dto.rate, description: dto.description?.trim() || null, version: updated.version } } } });
+        const effectiveFrom = this.taxEffectiveDate(dto.effectiveFrom);
+        if (taxDateString(effectiveFrom) < taxDateString(current.effectiveFrom))
+          throw new BadRequestException('A tax rate cannot be backdated before its current effective date');
+        const jurisdiction = dto.jurisdiction === undefined
+          ? current.jurisdiction
+          : cleanTaxJurisdiction(dto.jurisdiction);
+        const isDefault = dto.isDefault ?? current.isDefault;
+        if (isDefault)
+          await this.clearDefaultRate(tx, org, current.countryCode, jurisdiction, effectiveFrom, actor, id);
+        await this.saveTaxRateRevision(tx, current, previousTaxDay(effectiveFrom));
+        const updated = await tx.taxRate.update({
+          where: { id },
+          data: {
+            name,
+            rate: dto.rate,
+            description: dto.description?.trim() || null,
+            jurisdiction,
+            isDefault,
+            effectiveFrom,
+            effectiveTo: null,
+            version: { increment: 1 },
+          },
+        });
+        await tx.auditLog.create({ data: { organizationId: org, actorId: actor.sub, action: 'UPDATE', entityType: 'TaxRate', entityId: id, metadata: { previous: { name: current.name, rate: current.rate.toString(), description: current.description, jurisdiction: current.jurisdiction, isDefault: current.isDefault, effectiveFrom: taxDateString(current.effectiveFrom), version: current.version }, next: { name, rate: dto.rate, description: dto.description?.trim() || null, jurisdiction, isDefault, effectiveFrom: taxDateString(effectiveFrom), version: updated.version } } } });
         return updated;
       });
     } catch (error) {
@@ -373,17 +515,102 @@ export class OperationsService {
     }
   }
 
-  async taxRateStatus(org: string, id: string, isActive: boolean, actor: AuthUser) {
+  async taxRateStatus(org: string, id: string, dto: TaxRateStatusDto, actor: AuthUser) {
     return this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "TaxRate" WHERE "id" = ${id}::uuid AND "organizationId" = ${org}::uuid FOR UPDATE`;
       const rate = await tx.taxRate.findFirst({ where: { id, organizationId: org } });
       if (!rate) throw new NotFoundException('Tax rate not found');
-      if (!isActive && await tx.product.count({ where: { organizationId: org, taxRateId: id } }))
+      if (!dto.isActive && await tx.product.count({ where: { organizationId: org, taxRateId: id } }))
         throw new BadRequestException('Reassign this tax rate from its products and services before archiving it');
-      const updated = await tx.taxRate.update({ where: { id }, data: { isActive } });
-      await tx.auditLog.create({ data: { organizationId: org, actorId: actor.sub, action: isActive ? 'ACTIVATE' : 'ARCHIVE', entityType: 'TaxRate', entityId: id, metadata: { name: rate.name, rate: rate.rate.toString() } } });
+      if (rate.isActive === dto.isActive) return rate;
+      const effectiveFrom = this.taxEffectiveDate(dto.effectiveFrom);
+      if (taxDateString(effectiveFrom) < taxDateString(rate.effectiveFrom))
+        throw new BadRequestException('A tax rate status cannot be backdated before its current effective date');
+      if (dto.isActive && rate.isDefault)
+        await this.clearDefaultRate(tx, org, rate.countryCode, rate.jurisdiction, effectiveFrom, actor, id);
+      await this.saveTaxRateRevision(tx, rate, previousTaxDay(effectiveFrom));
+      const updated = await tx.taxRate.update({
+        where: { id },
+        data: { isActive: dto.isActive, effectiveFrom, effectiveTo: null, version: { increment: 1 } },
+      });
+      await tx.auditLog.create({ data: { organizationId: org, actorId: actor.sub, action: dto.isActive ? 'ACTIVATE' : 'ARCHIVE', entityType: 'TaxRate', entityId: id, metadata: { name: rate.name, rate: rate.rate.toString(), effectiveFrom: taxDateString(effectiveFrom) } } });
       return updated;
     });
+  }
+
+  private taxEffectiveDate(value?: string) {
+    const date = value?.slice(0, 10) ?? new Date().toISOString().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || taxDateString(taxDate(date)) !== date)
+      throw new BadRequestException('Tax effective date must be a valid YYYY-MM-DD date');
+    return taxDate(date);
+  }
+
+  private saveTaxRateRevision(
+    tx: Prisma.TransactionClient,
+    current: {
+      id: string; version: number; countryCode: string; jurisdiction: string | null;
+      name: string; rate: Prisma.Decimal; description: string | null; isActive: boolean;
+      isDefault: boolean; effectiveFrom: Date;
+    },
+    effectiveTo: Date,
+  ) {
+    return tx.taxRateRevision.create({
+      data: {
+        taxRateId: current.id,
+        version: current.version,
+        countryCode: current.countryCode,
+        jurisdiction: current.jurisdiction,
+        name: current.name,
+        rate: current.rate,
+        description: current.description,
+        isActive: current.isActive,
+        isDefault: current.isDefault,
+        effectiveFrom: current.effectiveFrom,
+        effectiveTo,
+      },
+    });
+  }
+
+  private async clearDefaultRate(
+    tx: Prisma.TransactionClient,
+    org: string,
+    countryCode: string,
+    jurisdiction: string | null,
+    effectiveFrom: Date,
+    actor: AuthUser,
+    exceptId?: string,
+  ) {
+    const currentDefaults = await tx.taxRate.findMany({
+      where: {
+        organizationId: org,
+        countryCode,
+        jurisdiction: jurisdiction === null
+          ? null
+          : { equals: jurisdiction, mode: 'insensitive' },
+        isDefault: true,
+        isActive: true,
+        ...(exceptId ? { id: { not: exceptId } } : {}),
+      },
+    });
+    for (const current of currentDefaults) {
+      if (taxDateString(current.effectiveFrom) > taxDateString(effectiveFrom))
+        throw new BadRequestException('The effective date must not precede the currently scheduled default tax rate');
+      await this.saveTaxRateRevision(tx, current, previousTaxDay(effectiveFrom));
+      await tx.taxRate.update({
+        where: { id: current.id },
+        data: { isDefault: false, effectiveFrom, effectiveTo: null, version: { increment: 1 } },
+      });
+      await tx.auditLog.create({
+        data: {
+          organizationId: org,
+          actorId: actor.sub,
+          action: 'UPDATE',
+          entityType: 'TaxRate',
+          entityId: current.id,
+          metadata: { action: 'DEFAULT_REPLACED', effectiveFrom: taxDateString(effectiveFrom) },
+        },
+      });
+    }
   }
 
   async createProduct(org: string, d: ProductDto, actor?: AuthUser) {
@@ -1172,10 +1399,30 @@ export class OperationsService {
   private async product(org: string, id: string, active = false) {
     const x = await this.db.product.findFirst({
       where: { id, organizationId: org, ...(active ? { isActive: true } : {}) },
-      include: { taxRateSetting: { select: { id: true, name: true, rate: true, version: true, isActive: true } } },
+      include: { taxRateSetting: { include: { revisions: true } } },
     });
     if (!x) throw new NotFoundException('Product not found');
-    return { ...x, taxRate: x.taxRateSetting?.rate ?? x.taxRate, taxRateVersion: x.taxRateSetting?.version ?? null, taxRateName: x.taxRateSetting?.name ?? (Number(x.taxRate) > 0 ? 'Custom tax' : 'No tax') };
+    const { taxRateSetting, ...productData } = x;
+    const version = taxRateSetting
+      ? taxRateVersionAt(taxRateSetting, taxRateSetting.revisions, new Date())
+      : undefined;
+    const organization = taxRateSetting
+      ? await this.db.organization.findUniqueOrThrow({
+        where: { id: org },
+        select: { countryCode: true, taxJurisdiction: true },
+      })
+      : null;
+    const applicableVersion = version?.isActive &&
+      (!organization || matchesTaxJurisdiction(version, organization.countryCode, organization.taxJurisdiction))
+      ? version
+      : undefined;
+    return {
+      ...productData,
+      taxRateId: applicableVersion ? x.taxRateId : null,
+      taxRate: applicableVersion?.rate ?? (taxRateSetting ? new Prisma.Decimal(0) : x.taxRate),
+      taxRateVersion: applicableVersion?.version ?? null,
+      taxRateName: applicableVersion?.name ?? (taxRateSetting ? 'No tax' : Number(x.taxRate) > 0 ? 'Custom tax' : 'No tax'),
+    };
   }
   private async warehouse(org: string, id: string, active = false) {
     const x = await this.db.warehouse.findFirst({

@@ -48,8 +48,9 @@ export class OrganizationStructureDto {
 
 export class TaxSetupDto {
   @ApiProperty() @IsIn(['Nigeria', 'Ghana', 'Kenya', 'South Africa']) taxCountry!: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) taxJurisdiction?: string;
   @ApiProperty() @IsIn(['Yes', 'No']) vatRegistered!: string;
-  @ApiProperty() @IsIn(['7.5%', '0%', 'Exempt']) salesVatRate!: string;
+  @ApiProperty() @IsIn(['7.5%', '0%', 'Exempt', 'Configure after setup']) salesVatRate!: string;
   @ApiProperty() @IsIn(['Monthly', 'Quarterly', 'Annually']) taxFrequency!: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(1000) taxNotes?: string;
 }

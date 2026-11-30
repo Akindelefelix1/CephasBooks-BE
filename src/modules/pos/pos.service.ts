@@ -14,6 +14,7 @@ import { customerCreditExposure, lockCustomerCredit, requireCreditOverride } fro
 import type { RecordPosCreditPaymentDto, UpdatePosReceiptSignaturesDto } from './dto/pos.dto.ts';
 import { postAutomaticJournal } from '../../common/automatic-accounting.ts';
 import { MailService } from '../mail/mail.service.ts';
+import { matchesTaxJurisdiction, taxRateVersionAt } from '../operations/tax-rate.utils.ts';
 
 function localDayStartUtc(date: string, timeZone: string) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
@@ -768,7 +769,7 @@ export class PosService {
     return this.db.$transaction(async (tx) => {
       const organization = await tx.organization.findUniqueOrThrow({
         where: { id: org },
-        select: { baseCurrency: true },
+        select: { baseCurrency: true, countryCode: true, taxJurisdiction: true },
       });
       if (data.idempotencyKey) {
         const prior = await tx.posSale.findFirst({
@@ -822,13 +823,14 @@ export class PosService {
       const saleBranchId = shift.register.branchId ?? data.branchId;
       await assertBranch(this.db, org, saleBranchId);
       const warehouse = shift.register.warehouse;
+      const saleDate = new Date();
       const products = await tx.product.findMany({
         where: {
           organizationId: org,
           id: { in: data.items.map((x) => x.productId) },
           isActive: true,
         },
-        include: { taxRateSetting: { select: { id: true, name: true, rate: true, version: true, isActive: true } } },
+        include: { taxRateSetting: { include: { revisions: true } } },
       });
       if (products.length !== data.items.length)
         throw new BadRequestException('One or more products are unavailable');
@@ -836,13 +838,12 @@ export class PosService {
       if (data.items.some((line) => line.taxRateVersion !== undefined && !line.taxRateId))
         throw new BadRequestException('A tax rate version must include its tax rate reference');
       const selectedTaxRates = requestedTaxRateIds.length
-        ? await tx.taxRate.findMany({ where: { organizationId: org, id: { in: requestedTaxRateIds } } })
+        ? await tx.taxRate.findMany({
+          where: { organizationId: org, id: { in: requestedTaxRateIds } },
+          include: { revisions: true },
+        })
         : [];
       const selectedTaxRateById = new Map(selectedTaxRates.map((rate) => [rate.id, rate]));
-      const taxRateRevisions = requestedTaxRateIds.length
-        ? await tx.taxRateRevision.findMany({ where: { taxRateId: { in: requestedTaxRateIds } } })
-        : [];
-      const taxRateRevisionByVersion = new Map(taxRateRevisions.map((revision) => [`${revision.taxRateId}:${revision.version}`, revision]));
       let subtotal = new Prisma.Decimal(0),
         discountTotal = new Prisma.Decimal(0),
         taxTotal = new Prisma.Decimal(0);
@@ -851,13 +852,15 @@ export class PosService {
         const selectedRate = line.taxRateId ? selectedTaxRateById.get(line.taxRateId) : savedProduct.taxRateSetting;
         if (line.taxRateId && !selectedRate)
           throw new BadRequestException('Selected tax rate does not belong to this organization');
-        const rateSnapshot = selectedRate && line.taxRateVersion !== undefined
-          ? selectedRate.version === line.taxRateVersion
-            ? selectedRate
-            : taxRateRevisionByVersion.get(`${selectedRate.id}:${line.taxRateVersion}`)
-          : selectedRate;
-        if (line.taxRateId && line.taxRateVersion !== undefined && !rateSnapshot)
-          throw new BadRequestException('The selected tax rate version is no longer available. Refresh the product list and try again.');
+        const rateSnapshot = selectedRate
+          ? taxRateVersionAt(selectedRate, selectedRate.revisions, saleDate)
+          : undefined;
+        if (selectedRate && (!rateSnapshot || !rateSnapshot.isActive))
+          throw new BadRequestException('Selected tax rate is not active on the sale date');
+        if (rateSnapshot && !matchesTaxJurisdiction(rateSnapshot, organization.countryCode, organization.taxJurisdiction))
+          throw new BadRequestException('Selected tax rate does not apply to the company country or tax jurisdiction');
+        if (line.taxRateId && line.taxRateVersion !== undefined && rateSnapshot?.version !== line.taxRateVersion)
+          throw new BadRequestException('Selected tax rate version is not effective on the sale date. Refresh the product list and try again.');
         const product = { ...savedProduct, taxRate: rateSnapshot?.rate ?? savedProduct.taxRateSetting?.rate ?? savedProduct.taxRate };
         assertSaleQuantity(product, line.quantity);
         const calculated = calculatePosLine(product, line.quantity, line.discount || 0);

@@ -26,7 +26,9 @@ import {
   ProjectPlanDto,
   ProjectStatusDto,
   RestockDto,
+  TaxConfigurationDto,
   TaxRateDto,
+  TaxRateStatusDto,
   TransferDto,
   WarehouseDto,
 } from './dto/operations.dto.ts';
@@ -60,8 +62,21 @@ export class OperationsController {
   @Get('product-categories') categories(@CurrentUser() u: AuthUser) {
     return this.operations.categories(u.organizationId);
   }
-  @Get('tax-rates') taxRates(@CurrentUser() u: AuthUser, @Query('includeInactive') includeInactive?: string) {
-    return this.operations.taxRates(u.organizationId, includeInactive === 'true');
+  @Get('tax-rates') taxRates(
+    @CurrentUser() u: AuthUser,
+    @Query('includeInactive') includeInactive?: string,
+    @Query('asOf') asOf?: string,
+  ) {
+    return this.operations.taxRates(u.organizationId, includeInactive === 'true', asOf);
+  }
+  @Get('tax-configuration') taxConfiguration(@CurrentUser() u: AuthUser) {
+    return this.operations.taxConfiguration(u.organizationId);
+  }
+  @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT) @Patch('tax-configuration') updateTaxConfiguration(
+    @CurrentUser() u: AuthUser,
+    @Body() d: TaxConfigurationDto,
+  ) {
+    return this.operations.updateTaxConfiguration(u.organizationId, d, u);
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT) @Post('tax-rates') createTaxRate(
     @CurrentUser() u: AuthUser,
@@ -79,9 +94,9 @@ export class OperationsController {
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT) @Patch('tax-rates/:id/status') taxRateStatus(
     @CurrentUser() u: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() d: ActiveStatusDto,
+    @Body() d: TaxRateStatusDto,
   ) {
-    return this.operations.taxRateStatus(u.organizationId, id, d.isActive, u);
+    return this.operations.taxRateStatus(u.organizationId, id, d, u);
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT) @Post('product-categories') createCategory(
     @CurrentUser() u: AuthUser,

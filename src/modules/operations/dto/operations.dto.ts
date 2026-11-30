@@ -43,6 +43,18 @@ export class TaxRateDto {
   @IsString() @IsNotEmpty() @MaxLength(100) name!: string;
   @Type(() => Number) @IsNumber({ maxDecimalPlaces: 4 }) @Min(0) @Max(100) rate!: number;
   @IsOptional() @IsString() @MaxLength(500) description?: string;
+  @IsOptional() @IsString() @MaxLength(120) jurisdiction?: string;
+  @IsOptional() @IsBoolean() isDefault?: boolean;
+  @IsOptional() @IsDateString() effectiveFrom?: string;
+}
+
+export class TaxConfigurationDto {
+  @IsOptional() @IsString() @MaxLength(120) jurisdiction?: string;
+}
+
+export class TaxRateStatusDto {
+  @IsBoolean() isActive!: boolean;
+  @IsOptional() @IsDateString() effectiveFrom?: string;
 }
 
 export class ProductCategoryDto {

@@ -13,6 +13,7 @@ import {
   invoicePaymentTermDays,
   paymentTermLabel,
 } from '../../common/payment-terms.ts';
+import { matchesTaxJurisdiction, taxRateVersionAt } from '../operations/tax-rate.utils.ts';
 
 @Injectable()
 export class InvoicesService {
@@ -94,26 +95,31 @@ export class InvoicesService {
       throw new BadRequestException('Due date must match the selected payment terms');
     const dueDate = dto.dueDate && !hasPaymentTerms ? new Date(dto.dueDate) : expectedDueDate;
     const savedPaymentTerms = paymentTerms ?? paymentTermLabel(paymentTermsDays);
+    const organization = await this.prisma.organization.findUniqueOrThrow({
+      where: { id: organizationId },
+      select: { baseCurrency: true, countryCode: true, taxJurisdiction: true },
+    });
     const taxRateIds = [...new Set(dto.items.flatMap((item) => item.taxRateId ? [item.taxRateId] : []))];
     const configuredRates = taxRateIds.length
-      ? await this.prisma.taxRate.findMany({ where: { organizationId, id: { in: taxRateIds } } })
+      ? await this.prisma.taxRate.findMany({
+        where: { organizationId, id: { in: taxRateIds } },
+        include: { revisions: true },
+      })
       : [];
     const configuredRateById = new Map(configuredRates.map((rate) => [rate.id, rate]));
-    const revisions = taxRateIds.length
-      ? await this.prisma.taxRateRevision.findMany({ where: { taxRateId: { in: taxRateIds } } })
-      : [];
-    const revisionByVersion = new Map(revisions.map((revision) => [`${revision.taxRateId}:${revision.version}`, revision]));
     const items = dto.items.map((item) => {
       const configured = item.taxRateId ? configuredRateById.get(item.taxRateId) : undefined;
       if (item.taxRateId && !configured)
         throw new BadRequestException('Selected tax rate does not belong to this organization');
-      const snapshot = item.taxRateVersion === undefined || !configured
-        ? configured
-        : configured.version === item.taxRateVersion
-          ? configured
-          : revisionByVersion.get(`${configured.id}:${item.taxRateVersion}`);
-      if (item.taxRateId && item.taxRateVersion !== undefined && !snapshot)
-        throw new BadRequestException('The selected tax rate version is no longer available. Refresh the tax selection and try again.');
+      const snapshot = configured
+        ? taxRateVersionAt(configured, configured.revisions, dto.issueDate)
+        : undefined;
+      if (configured && (!snapshot || !snapshot.isActive))
+        throw new BadRequestException('Selected tax rate is not active on the invoice issue date');
+      if (snapshot && !matchesTaxJurisdiction(snapshot, organization.countryCode, organization.taxJurisdiction))
+        throw new BadRequestException('Selected tax rate does not apply to the company country or tax jurisdiction');
+      if (item.taxRateId && item.taxRateVersion !== undefined && snapshot?.version !== item.taxRateVersion)
+        throw new BadRequestException('Selected tax rate version is not effective on the invoice issue date. Refresh the tax selection and try again.');
       const taxRate = snapshot?.rate ?? new Prisma.Decimal(item.taxRate ?? 0);
       const base = new Prisma.Decimal(item.quantity).mul(item.unitPrice);
       const taxAmount = base.mul(taxRate).div(100).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP);
@@ -134,10 +140,7 @@ export class InvoicesService {
     const lineTotal = items.reduce((sum, item) => sum.add(item.lineTotal), new Prisma.Decimal(0));
     const shippingAmount = new Prisma.Decimal(dto.shippingAmount ?? 0);
     const number = (await this.nextNumber(organizationId)).number;
-    const baseCurrency = (await this.prisma.organization.findUniqueOrThrow({
-      where: { id: organizationId },
-      select: { baseCurrency: true },
-    })).baseCurrency;
+    const baseCurrency = organization.baseCurrency;
     const currency = dto.currency?.toUpperCase() ?? baseCurrency;
     if (dto.projectId && currency !== baseCurrency)
       throw new BadRequestException('Project invoices must use the organization base currency for variance reporting');
