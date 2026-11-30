@@ -24,6 +24,10 @@ const SYSTEM_ROLE_PERMISSIONS: Partial<Record<Role, string[]>> = {
   OWNER: ['*'], ADMIN: ['*'], ACCOUNTANT: ['*'], APPROVER: ['*'], MEMBER: ['*'], AUDITOR: ['*'],
 };
 
+export function isSystemOwnerOrAdmin(user: Pick<AuthUser, 'role' | 'customRoleId'>) {
+  return !user.customRoleId && (user.role === 'OWNER' || user.role === 'ADMIN');
+}
+
 async function fetchPages<T>(pageCount: number, fetchPage: (page: number) => Promise<T>): Promise<T[]> {
   const pages: T[] = [];
   for (let page = 2; page <= pageCount; page += 5) {
@@ -46,6 +50,7 @@ export class OfflineService {
       ? user.permissions ?? []
       : SYSTEM_ROLE_PERMISSIONS[user.role as Role] ?? [];
     const can = (permission: string) => permissions.includes('*') || permissions.includes(permission);
+    const isPrivilegedSystemRole = isSystemOwnerOrAdmin(user);
     const canReadDirectory = user.customRoleId
       ? can('users.view')
       : ['OWNER', 'ADMIN', 'AUDITOR'].includes(user.role);
@@ -235,7 +240,7 @@ export class OfflineService {
       load('dashboard.view', '/workflow/summary', () => workflow.summary(org, user.sub)),
       load('dashboard.view', '/workflow/documents?', () => workflow.documents(org, {})),
       load('approvals.review', '/workflow/approvals?', () => workflow.approvals(org, {})),
-      ...( ['OWNER', 'ADMIN'].includes(user.role)
+      ...(isPrivilegedSystemRole
         ? [load('settings.manage', '/workflow/approval-policies', () => workflow.approvalPolicies(org))]
         : []),
       loadAny(['dashboard.view', 'sales.view', 'purchases.view'], '/workflow/notifications?', () => workflow.notifications(org, user.sub, {})),
@@ -249,12 +254,12 @@ export class OfflineService {
       load('reports.view', '/insights/ai/history', () => insights.aiHistory(org)),
       load('reports.view', '/insights/workbooks', () => insights.workbooks(org)),
       load('settings.manage', '/organizations/current/admin', () => organizations.admin(org)),
-      ...( ['OWNER', 'ADMIN'].includes(user.role)
+      ...(isPrivilegedSystemRole
         ? [load('sales.view', '/pos/audit', () => pos.posAudit(org))]
         : []),
     ]);
 
-    if (['OWNER', 'ADMIN'].includes(user.role)) {
+    if (isPrivilegedSystemRole) {
       const saleRows = resources['/pos/sales?limit=100&page=1'] as { data?: Array<{ id: string }> } | undefined;
       await Promise.all((saleRows?.data ?? []).slice(0, 100).map((sale) =>
         load('sales.view', `/pos/sales/${sale.id}/audit`, () => pos.saleAudit(org, sale.id)),
