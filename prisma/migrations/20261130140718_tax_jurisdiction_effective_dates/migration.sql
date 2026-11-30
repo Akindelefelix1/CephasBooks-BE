@@ -13,6 +13,10 @@ SET "countryCode" = o."countryCode"
 FROM "Organization" o
 WHERE o."id" = t."organizationId";
 
+UPDATE "TaxRate"
+SET "effectiveFrom" = CURRENT_DATE
+WHERE "effectiveFrom" = DATE '1900-01-01';
+
 ALTER TABLE "TaxRateRevision"
 ADD COLUMN "countryCode" CHAR(2) NOT NULL DEFAULT 'NG',
 ADD COLUMN "jurisdiction" VARCHAR(120),
@@ -69,16 +73,25 @@ WHERE o."countryCode" = 'NG'
     WHERE t."organizationId" = o."id" AND t."name" = 'Tax Exempt'
   );
 
-UPDATE "TaxRate"
+UPDATE "TaxRate" t
 SET "isDefault" = true
-WHERE "countryCode" = 'NG' AND "name" = 'Standard VAT' AND "rate" = 7.5
-  AND "isActive" = true
+FROM "Organization" o
+WHERE o."id" = t."organizationId"
+  AND o."countryCode" = 'NG'
+  AND t."countryCode" = 'NG'
+  AND t."isActive" = true
+  AND upper(COALESCE(o."onboardingData"->'tax'->>'vatRegistered', 'YES')) <> 'NO'
+  AND t."name" = CASE
+    WHEN o."onboardingData"->'tax'->>'salesVatRate' = '0%' THEN 'Zero-Rated'
+    WHEN o."onboardingData"->'tax'->>'salesVatRate' = 'Exempt' THEN 'Tax Exempt'
+    ELSE 'Standard VAT'
+  END
   AND NOT EXISTS (
     SELECT 1 FROM "TaxRate" t2
-    WHERE t2."organizationId" = "TaxRate"."organizationId"
+    WHERE t2."organizationId" = t."organizationId"
       AND t2."countryCode" = 'NG' AND t2."isDefault" = true AND t2."isActive" = true
       AND t2."jurisdiction" IS NULL
-      AND t2."id" <> "TaxRate"."id"
+      AND t2."id" <> t."id"
   );
 
 ALTER TABLE "TaxRate"

@@ -14,6 +14,9 @@ enum Role {
   APPROVER
   MEMBER
   AUDITOR
+  FINANCE_MANAGER
+  SALES_MANAGER
+  INVENTORY_MANAGER
 }
 
 enum InvoiceStatus {
@@ -238,8 +241,10 @@ model User {
   stockMovementsPerformed    StockMovement[]                  @relation("StockMovementActor")
   goodsReceivedNotesRecorded GoodsReceivedNote[]              @relation("GoodsReceivedNoteRecorder")
   customerCreditAdjustments  CustomerCreditLimitAdjustment[]  @relation("CustomerCreditLimitAdjustmentActor")
+  customerCreditRequests     CustomerCreditOverrideApproval[] @relation("CustomerCreditOverrideRequester")
   customerCreditApprovals    CustomerCreditOverrideApproval[] @relation("CustomerCreditOverrideApprover")
   posCreditPaymentsReceived  PosCreditPayment[]               @relation("PosCreditPaymentReceiver")
+  createdInvoices            Invoice[]                        @relation("InvoiceCreator")
 }
 
 model Organization {
@@ -261,6 +266,7 @@ model Organization {
   memberships               Membership[]
   pushSubscriptions         PushSubscription[]
   customRoles               CustomRole[]
+  approvalPolicies          ApprovalPolicy[]
   customers                 Customer[]
   customerCreditAdjustments CustomerCreditLimitAdjustment[]
   customerCreditApprovals   CustomerCreditOverrideApproval[]
@@ -362,12 +368,25 @@ model ApprovalRequest {
   notes          String?
   decisionNote   String?
   decidedAt      DateTime?
+  decidedBy      String?
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
   organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@unique([organizationId, entityType, reference])
   @@index([organizationId, status, createdAt])
+}
+
+model ApprovalPolicy {
+  id                 String       @id @default(uuid()) @db.Uuid
+  organizationId     String       @db.Uuid
+  entityType         String       @db.VarChar(24)
+  allowSelfApproval  Boolean      @default(false)
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, entityType])
 }
 
 model AppNotification {
@@ -848,6 +867,8 @@ model StockAdjustment {
   reason         String
   status         AdjustmentStatus @default(DRAFT)
   notes          String?
+  createdBy      String?
+  approvedBy     String?
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
   organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict)
@@ -980,6 +1001,7 @@ model CustomerCreditOverrideApproval {
   id               String       @id @default(uuid()) @db.Uuid
   organizationId   String       @db.Uuid
   customerId       String       @db.Uuid
+  requestedById    String?      @db.Uuid
   approverId       String?      @db.Uuid
   targetType       String       @db.VarChar(24)
   targetId         String       @db.VarChar(64)
@@ -990,6 +1012,7 @@ model CustomerCreditOverrideApproval {
   createdAt        DateTime     @default(now())
   organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   customer         Customer     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  requestedBy      User?        @relation("CustomerCreditOverrideRequester", fields: [requestedById], references: [id], onDelete: SetNull)
   approver         User?        @relation("CustomerCreditOverrideApprover", fields: [approverId], references: [id], onDelete: SetNull)
 
   @@unique([organizationId, targetType, targetId])
@@ -1002,6 +1025,7 @@ model Invoice {
   branchId         String?           @db.Uuid
   projectId        String?           @db.Uuid
   customerId       String            @db.Uuid
+  createdById      String?           @db.Uuid
   number           String
   status           InvoiceStatus     @default(DRAFT)
   currency         String            @default("NGN") @db.Char(3)
@@ -1020,6 +1044,7 @@ model Invoice {
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
   organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  createdBy        User?             @relation("InvoiceCreator", fields: [createdById], references: [id], onDelete: SetNull)
   project          Project?          @relation(fields: [projectId], references: [id], onDelete: SetNull)
   customer         Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict)
   items            InvoiceItem[]
@@ -1242,6 +1267,8 @@ model PurchaseRequest {
   requestedBy    String
   requiredDate   DateTime              @db.Date
   status         PurchaseRequestStatus @default(DRAFT)
+  approvedBy     String?
+  processedBy    String?
   currency       String                @default("NGN") @db.Char(3)
   items          Json
   total          Decimal               @db.Decimal(19, 4)
@@ -1302,6 +1329,8 @@ model Bill {
   total           Decimal           @db.Decimal(19, 4)
   paidAmount      Decimal           @default(0) @db.Decimal(19, 4)
   notes           String?
+  createdBy       String?
+  approvedBy      String?
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
   organization    Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
@@ -1352,6 +1381,7 @@ model SupplierPayment {
   currency       String       @default("NGN") @db.Char(3)
   method         String
   notes          String?
+  processedBy    String?
   reversedAt     DateTime?
   createdAt      DateTime     @default(now())
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
@@ -1379,6 +1409,8 @@ model Expense {
   currency       String        @default("NGN") @db.Char(3)
   status         ExpenseStatus @default(PENDING)
   notes          String?
+  createdBy      String?
+  approvedBy     String?
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
   organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict)

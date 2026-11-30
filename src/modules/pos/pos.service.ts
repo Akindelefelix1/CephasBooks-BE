@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../database/prisma.service.ts';
+import { assertMakerChecker } from '../../common/approval-separation.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
 import { customerCreditExposure, lockCustomerCredit, requireCreditOverride } from '../customers/customer-credit.ts';
 import type { RecordPosCreditPaymentDto, UpdatePosReceiptSignaturesDto } from './dto/pos.dto.ts';
@@ -906,7 +907,12 @@ export class PosService {
         if (!customer) throw new BadRequestException('Selected customer is unavailable');
         const exposure = await customerCreditExposure(tx, org, data.customerId);
         if (exposure.add(credit).gt(customer.creditLimit)) {
-          requireCreditOverride(approvalActor, data.creditLimitOverride, data.creditLimitOverrideReason);
+          requireCreditOverride(
+            approvalActor,
+            data.creditLimitOverride,
+            data.creditLimitOverrideReason,
+          );
+          await assertMakerChecker(tx, org, 'CREDIT_OVERRIDE', cashierId, cashierId);
           creditApproval = {
             customerId: customer.id,
             limit: customer.creditLimit,
@@ -989,6 +995,7 @@ export class PosService {
           data: {
             organizationId: org,
             customerId: creditApproval.customerId,
+            requestedById: cashierId,
             approverId: cashierId,
             targetType: 'POS_SALE',
             targetId: sale.id,

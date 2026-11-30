@@ -41,7 +41,7 @@ export class CustomersController {
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT)
   @Post() create(@CurrentUser() u: AuthUser, @Body() dto: CreateCustomerDto) {
-    return this.customers.create(u.organizationId, u.sub, dto);
+    return this.customers.create(u.organizationId, u, dto);
   }
   @Get(':id') get(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.customers.get(u.organizationId, id);
@@ -82,7 +82,7 @@ export class CustomersController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateCustomerDto,
   ) {
-    return this.customers.update(u.organizationId, id, u.sub, dto);
+    return this.customers.update(u.organizationId, id, u, dto);
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT)
   @Delete(':id') archive(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {

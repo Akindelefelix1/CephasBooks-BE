@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { AdjustmentStatus, Prisma, ProjectStatus } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../database/prisma.service.ts';
+import { assertMakerChecker } from '../../common/approval-separation.ts';
 import { postAutomaticJournal } from '../../common/automatic-accounting.ts';
 import type { AuthUser } from '../../common/decorators/current-user.decorator.ts';
 import type {
@@ -492,7 +493,8 @@ export class OperationsService {
         const isDefault = dto.isDefault ?? current.isDefault;
         if (isDefault)
           await this.clearDefaultRate(tx, org, current.countryCode, jurisdiction, effectiveFrom, actor, id);
-        await this.saveTaxRateRevision(tx, current, previousTaxDay(effectiveFrom));
+        if (taxDateString(effectiveFrom) > taxDateString(current.effectiveFrom))
+          await this.saveTaxRateRevision(tx, current, previousTaxDay(effectiveFrom));
         const updated = await tx.taxRate.update({
           where: { id },
           data: {
@@ -528,7 +530,8 @@ export class OperationsService {
         throw new BadRequestException('A tax rate status cannot be backdated before its current effective date');
       if (dto.isActive && rate.isDefault)
         await this.clearDefaultRate(tx, org, rate.countryCode, rate.jurisdiction, effectiveFrom, actor, id);
-      await this.saveTaxRateRevision(tx, rate, previousTaxDay(effectiveFrom));
+      if (taxDateString(effectiveFrom) > taxDateString(rate.effectiveFrom))
+        await this.saveTaxRateRevision(tx, rate, previousTaxDay(effectiveFrom));
       const updated = await tx.taxRate.update({
         where: { id },
         data: { isActive: dto.isActive, effectiveFrom, effectiveTo: null, version: { increment: 1 } },
@@ -595,7 +598,8 @@ export class OperationsService {
     for (const current of currentDefaults) {
       if (taxDateString(current.effectiveFrom) > taxDateString(effectiveFrom))
         throw new BadRequestException('The effective date must not precede the currently scheduled default tax rate');
-      await this.saveTaxRateRevision(tx, current, previousTaxDay(effectiveFrom));
+      if (taxDateString(effectiveFrom) > taxDateString(current.effectiveFrom))
+        await this.saveTaxRateRevision(tx, current, previousTaxDay(effectiveFrom));
       await tx.taxRate.update({
         where: { id: current.id },
         data: { isDefault: false, effectiveFrom, effectiveTo: null, version: { increment: 1 } },
@@ -1198,7 +1202,7 @@ export class OperationsService {
       orderBy: [{ adjustmentDate: 'desc' }, { createdAt: 'desc' }],
     });
   }
-  async createAdjustment(org: string, d: AdjustmentDto) {
+  async createAdjustment(org: string, actorEmail: string, d: AdjustmentDto) {
     const [product] = await Promise.all([
       this.product(org, d.productId, true),
       this.warehouse(org, d.warehouseId, true),
@@ -1207,10 +1211,20 @@ export class OperationsService {
       throw new BadRequestException('Services cannot have stock adjustments');
     if (d.quantityDelta === 0) throw new BadRequestException('Adjustment quantity cannot be zero');
     return this.db.stockAdjustment.create({
-      data: { ...d, adjustmentDate: this.dateOnly(d.adjustmentDate), organizationId: org },
+      data: {
+        ...d,
+        createdBy: actorEmail,
+        adjustmentDate: this.dateOnly(d.adjustmentDate),
+        organizationId: org,
+      },
     });
   }
-  async adjustmentStatus(org: string, id: string, status: AdjustmentStatus) {
+  async adjustmentStatus(
+    org: string,
+    id: string,
+    status: AdjustmentStatus,
+    actorEmail: string,
+  ) {
     const adjustment = await this.db.stockAdjustment.findFirst({
       where: { id, organizationId: org },
     });
@@ -1219,6 +1233,8 @@ export class OperationsService {
       throw new BadRequestException('Only draft adjustments can be changed');
     if (!['APPROVED', 'VOID'].includes(status))
       throw new BadRequestException('A draft adjustment can only be approved or voided');
+    if (status === 'APPROVED')
+      await assertMakerChecker(this.db, org, 'STOCK_ADJUSTMENT', adjustment.createdBy, actorEmail);
     if (status === 'APPROVED' && adjustment.quantityDelta.lt(0))
       await this.requireStock(
         org,
@@ -1227,7 +1243,10 @@ export class OperationsService {
         adjustment.quantityDelta.abs().toNumber(),
       );
     return this.db.$transaction(async (tx) => {
-      const updated = await tx.stockAdjustment.update({ where: { id }, data: { status } });
+      const updated = await tx.stockAdjustment.update({
+        where: { id },
+        data: { status, ...(status === 'APPROVED' ? { approvedBy: actorEmail } : {}) },
+      });
       if (status === 'APPROVED')
         await tx.stockMovement.create({
           data: {

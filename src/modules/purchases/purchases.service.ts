@@ -7,6 +7,7 @@ import {
   PurchaseRequestStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service.ts';
+import { assertDifferentActors, assertMakerChecker } from '../../common/approval-separation.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
 import {
   postAutomaticJournal,
@@ -193,13 +194,14 @@ export class PurchasesService {
       orderBy: { createdAt: 'desc' },
     });
   }
-  async createRequest(org: string, d: RequestDto) {
+  async createRequest(org: string, actorEmail: string, d: RequestDto) {
     await assertBranch(this.db, org, d.branchId);
     const { total } = this.totals(d.items);
     const currency = await this.currency(org, d.currency);
     return this.db.purchaseRequest.create({
       data: {
         ...d,
+        requestedBy: actorEmail,
         currency,
         organizationId: org,
         status: 'PENDING',
@@ -209,7 +211,12 @@ export class PurchasesService {
       },
     });
   }
-  async requestStatus(org: string, id: string, status: PurchaseRequestStatus) {
+  async requestStatus(
+    org: string,
+    id: string,
+    status: PurchaseRequestStatus,
+    actorEmail: string,
+  ) {
     const x = await this.db.purchaseRequest.findFirst({ where: { id, organizationId: org } });
     if (!x) throw new NotFoundException('Purchase request not found');
     if (['REJECTED', 'CANCELLED', 'CONVERTED'].includes(x.status))
@@ -221,7 +228,12 @@ export class PurchasesService {
     };
     if (!allowed[x.status]?.includes(status))
       throw new BadRequestException('Invalid purchase request status transition');
-    return this.db.purchaseRequest.update({ where: { id }, data: { status } });
+    if (status === 'APPROVED')
+      await assertMakerChecker(this.db, org, 'PURCHASE_REQUEST', x.requestedBy, actorEmail);
+    return this.db.purchaseRequest.update({
+      where: { id },
+      data: { status, ...(status === 'APPROVED' ? { approvedBy: actorEmail } : {}) },
+    });
   }
   orders(org: string, q: Record<string, string>) {
     return this.db.purchaseOrder.findMany({
@@ -482,7 +494,7 @@ export class PurchasesService {
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
   }
-  async createOrder(org: string, d: OrderDto) {
+  async createOrder(org: string, actorEmail: string, d: OrderDto) {
     await assertBranch(this.db, org, d.branchId);
     await this.supplier(org, d.supplierId);
     if (new Date(d.deliveryDate) < new Date(d.orderDate))
@@ -490,8 +502,13 @@ export class PurchasesService {
     if (d.requestId) {
       const r = await this.db.purchaseRequest.findFirst({
         where: { id: d.requestId, organizationId: org, status: 'APPROVED' },
+        select: { requestedBy: true, approvedBy: true },
       });
       if (!r) throw new BadRequestException('Only an approved request can become an order');
+      assertDifferentActors(actorEmail, [
+        { email: r.requestedBy, duty: 'request creator' },
+        { email: r.approvedBy, duty: 'request approver' },
+      ]);
     }
     const t = this.totals(d.items);
     const currency = await this.currency(org, d.currency);
@@ -511,7 +528,7 @@ export class PurchasesService {
       if (d.requestId)
         await tx.purchaseRequest.update({
           where: { id: d.requestId },
-          data: { status: 'CONVERTED' },
+          data: { status: 'CONVERTED', processedBy: actorEmail },
         });
       return o;
     });
@@ -537,7 +554,7 @@ export class PurchasesService {
       orderBy: { createdAt: 'desc' },
     });
   }
-  async createBill(org: string, d: BillDto) {
+  async createBill(org: string, actorEmail: string, d: BillDto) {
     await assertBranch(this.db, org, d.branchId);
     const supplier = await this.supplier(org, d.supplierId);
     if (d.dueDate && d.dueDate.slice(0, 10) < d.issueDate.slice(0, 10))
@@ -575,6 +592,7 @@ export class PurchasesService {
         const b = await tx.bill.create({
           data: {
             ...d,
+            createdBy: actorEmail,
             currency,
             organizationId: org,
             issueDate: new Date(d.issueDate),
@@ -606,6 +624,7 @@ export class PurchasesService {
   }
   async orderToBill(
     org: string,
+    actorEmail: string,
     id: string,
     d: { number?: string; issueDate: string; dueDate?: string },
   ) {
@@ -618,7 +637,7 @@ export class PurchasesService {
     });
     if (!o) throw new BadRequestException('Purchase order is unavailable');
     const number = d.number || (await this.nextBillNumber(org));
-    return this.createBill(org, {
+    return this.createBill(org, actorEmail, {
       branchId: o.branchId ?? undefined,
       supplierId: o.supplierId,
       purchaseOrderId: o.id,
@@ -630,7 +649,7 @@ export class PurchasesService {
       notes: o.notes ?? undefined,
     });
   }
-  async billStatus(org: string, id: string, status: BillStatus) {
+  async billStatus(org: string, id: string, status: BillStatus, actorEmail: string) {
     const x = await this.db.bill.findFirst({ where: { id, organizationId: org } });
     if (!x) throw new NotFoundException('Bill not found');
     if (x.paidAmount.gt(0) && ['DRAFT', 'PENDING_APPROVAL', 'VOID'].includes(status))
@@ -643,8 +662,13 @@ export class PurchasesService {
     };
     if (!allowed[x.status]?.includes(status))
       throw new BadRequestException('Invalid bill status transition');
+    if (status === 'APPROVED')
+      await assertMakerChecker(this.db, org, 'BILL', x.createdBy, actorEmail);
     return this.db.$transaction(async (tx) => {
-      const bill = await tx.bill.update({ where: { id }, data: { status } });
+      const bill = await tx.bill.update({
+        where: { id },
+        data: { status, ...(status === 'APPROVED' ? { approvedBy: actorEmail } : {}) },
+      });
       if (status === 'APPROVED')
         await postAutomaticJournal(tx, {
           organizationId: org,
@@ -720,7 +744,7 @@ export class PurchasesService {
     if (period === 'DUE_30_PLUS') return { dueDate: { gt: after(30) } };
     return {};
   }
-  async createPayment(org: string, d: SupplierPaymentDto) {
+  async createPayment(org: string, actorEmail: string, d: SupplierPaymentDto) {
     await assertBranch(this.db, org, d.branchId);
     return this.db.$transaction(async (tx) => {
       const b = await tx.bill.findFirst({
@@ -731,6 +755,10 @@ export class PurchasesService {
         },
       });
       if (!b) throw new BadRequestException('Only an approved bill can be paid');
+      assertDifferentActors(actorEmail, [
+        { email: b.createdBy, duty: 'bill creator' },
+        { email: b.approvedBy, duty: 'bill approver' },
+      ]);
       const amount = new Prisma.Decimal(d.amount),
         out = b.total.sub(b.paidAmount);
       if (amount.gt(out)) throw new BadRequestException('Payment exceeds bill balance');
@@ -750,6 +778,7 @@ export class PurchasesService {
       const p = await tx.supplierPayment.create({
         data: {
           ...d,
+          processedBy: actorEmail,
           organizationId: org,
           branchId: d.branchId ?? b.branchId,
           supplierId: b.supplierId,
@@ -840,7 +869,7 @@ export class PurchasesService {
       orderBy: { expenseDate: 'desc' },
     });
   }
-  async createExpense(org: string, d: ExpenseDto) {
+  async createExpense(org: string, actorEmail: string, d: ExpenseDto) {
     await assertBranch(this.db, org, d.branchId);
     if (d.supplierId) await this.supplier(org, d.supplierId);
     if (d.projectId && !(await this.db.project.findFirst({ where: { id: d.projectId, organizationId: org } })))
@@ -857,6 +886,7 @@ export class PurchasesService {
     const expense = await this.db.expense.create({
       data: {
         ...d,
+        createdBy: actorEmail,
         currency,
         organizationId: org,
         expenseDate: new Date(d.expenseDate),
@@ -880,7 +910,7 @@ export class PurchasesService {
       orderBy: { name: 'asc' },
     });
   }
-  async expenseStatus(org: string, id: string, status: ExpenseStatus) {
+  async expenseStatus(org: string, id: string, status: ExpenseStatus, actorEmail: string) {
     return this.db.$transaction(async (tx) => {
       const e = await tx.expense.findFirst({ where: { id, organizationId: org } });
       if (!e) throw new NotFoundException('Expense not found');
@@ -890,6 +920,8 @@ export class PurchasesService {
       };
       if (!allowed[e.status]?.includes(status))
         throw new BadRequestException('Invalid expense status transition');
+      if (status === 'APPROVED')
+        await assertMakerChecker(tx, org, 'EXPENSE', e.createdBy, actorEmail);
       if (status === 'APPROVED' && e.bankAccountId)
         await this.postBank(
           tx,
@@ -941,7 +973,10 @@ export class PurchasesService {
           await this.recalc(tx, org, bt.bankAccountId);
         }
       }
-      return tx.expense.update({ where: { id }, data: { status } });
+      return tx.expense.update({
+        where: { id },
+        data: { status, ...(status === 'APPROVED' ? { approvedBy: actorEmail } : {}) },
+      });
     });
   }
   private async postBank(

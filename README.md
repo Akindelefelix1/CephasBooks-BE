@@ -26,6 +26,10 @@ test/           end-to-end test configuration
 
 Each request derives its organization from a verified token; resource services additionally scope every query by `organizationId`. Never accept a tenant id from client input. Money uses PostgreSQL `Decimal`, never floating point. Financial records should be voided/reversed rather than physically deleted.
 
+## Team roles and approval controls
+
+Finance Manager, Sales Manager, and Inventory Manager have module-scoped default permissions. Administrators can define custom roles and choose their permissions. Approval policies are organization-specific; self-approval is denied by default, and only owners or administrators can change an exception. Policy changes are recorded in the audit log. Approval and processing routes also enforce creator/approver separation for supported transactions.
+
 ## Quality gates
 
 ```bash

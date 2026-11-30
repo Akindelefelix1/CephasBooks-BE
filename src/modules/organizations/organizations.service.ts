@@ -21,6 +21,7 @@ import { MailService } from '../mail/mail.service.ts';
 import * as argon2 from 'argon2';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { isISO4217CurrencyCode } from 'class-validator';
+import { ALL_ROLE_PERMISSIONS } from '../../common/role-permissions.ts';
 
 const STEP_ORDER = ['business', 'financial', 'structure', 'tax', 'team'] as const;
 type StepName = (typeof STEP_ORDER)[number];
@@ -31,29 +32,6 @@ const COUNTRY_CODES: Record<string, string> = {
   Kenya: 'KE',
   'South Africa': 'ZA',
 };
-
-const ROLE_PERMISSIONS = [
-  'dashboard.view',
-  'banking.view',
-  'banking.accounts.view',
-  'banking.transactions.view',
-  'banking.reconciliation.view',
-  'banking.manage',
-  'sales.view',
-  'sales.manage',
-  'purchases.view',
-  'purchases.manage',
-  'accounting.view',
-  'accounting.manage',
-  'inventory.view',
-  'inventory.manage',
-  'reports.view',
-  'reports.export',
-  'approvals.review',
-  'users.view',
-  'users.manage',
-  'settings.manage',
-] as const;
 
 @Injectable()
 export class OrganizationsService {
@@ -707,7 +685,14 @@ export class OrganizationsService {
     if (!dto.name.trim()) throw new BadRequestException('Role name is required');
     if (dto.baseRole === 'OWNER')
       throw new BadRequestException('Custom roles cannot grant owner access');
-    if (dto.permissions.some((permission) => !ROLE_PERMISSIONS.includes(permission as never)))
+    if (
+      dto.permissions.some(
+        (permission) =>
+          !ALL_ROLE_PERMISSIONS.includes(
+            permission as (typeof ALL_ROLE_PERMISSIONS)[number],
+          ),
+      )
+    )
       throw new BadRequestException('Custom role contains an unsupported permission');
   }
 

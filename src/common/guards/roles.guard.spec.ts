@@ -181,4 +181,75 @@ describe('RolesGuard custom permissions', () => {
       ),
     ).toBe(true);
   });
+
+  it('applies least-privilege module permissions to built-in manager roles', () => {
+    const reflector = {
+      getAllAndOverride: jest.fn().mockReturnValue([Role.OWNER, Role.ADMIN, Role.ACCOUNTANT]),
+    };
+    const guard = new RolesGuard(reflector as unknown as Reflector);
+    const managerContext = (role: Role, permissions: string[], url: string) =>
+      ({
+        getHandler: () => undefined,
+        getClass: () => undefined,
+        switchToHttp: () => ({
+          getRequest: () => ({
+            method: 'POST',
+            url,
+            user: { role, permissions },
+          }),
+        }),
+      }) as unknown as ExecutionContext;
+
+    expect(
+      guard.canActivate(
+        managerContext(Role.FINANCE_MANAGER, ['accounting.manage'], '/api/v1/accounting/journals'),
+      ),
+    ).toBe(true);
+    expect(
+      guard.canActivate(
+        managerContext(Role.FINANCE_MANAGER, ['accounting.manage'], '/api/v1/sales/quotations'),
+      ),
+    ).toBe(false);
+  });
+
+  it('does not let a manager permission override an owner-only endpoint', () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue([Role.OWNER]) };
+    const guard = new RolesGuard(reflector as unknown as Reflector);
+    const context = {
+      getHandler: () => undefined,
+      getClass: () => undefined,
+      switchToHttp: () => ({
+        getRequest: () => ({
+          method: 'DELETE',
+          url: '/api/v1/organizations/current',
+          user: { role: Role.FINANCE_MANAGER, permissions: ['settings.manage'] },
+        }),
+      }),
+    } as unknown as ExecutionContext;
+
+    expect(guard.canActivate(context)).toBe(false);
+  });
+
+  it('reserves self-approval policy administration for system owners and admins', () => {
+    const reflector = {
+      getAllAndOverride: jest.fn().mockReturnValue([Role.OWNER, Role.ADMIN]),
+    };
+    const context = {
+      getHandler: () => undefined,
+      getClass: () => undefined,
+      switchToHttp: () => ({
+        getRequest: () => ({
+          method: 'PATCH',
+          url: '/api/v1/workflow/approval-policies',
+          user: {
+            role: Role.ADMIN,
+            customRoleId: 'custom-admin-based-role',
+            permissions: ['settings.manage'],
+          },
+        }),
+      }),
+    } as unknown as ExecutionContext;
+
+    expect(new RolesGuard(reflector as unknown as Reflector).canActivate(context)).toBe(false);
+  });
 });

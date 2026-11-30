@@ -1,9 +1,13 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DocumentStatus, WorkflowStatus } from '@prisma/client';
+import type { AuthUser } from '../../common/decorators/current-user.decorator.ts';
+import { assertMakerChecker } from '../../common/approval-separation.ts';
 import { PrismaService } from '../../database/prisma.service.ts';
+import { APPROVAL_POLICY_ENTITY_TYPES } from './dto/workflow.dto.ts';
 import type {
   ApprovalDecisionDto,
   ApprovalDto,
+  ApprovalPolicyDto,
   DocumentDto,
   NotificationDto,
   WorkflowDto,
@@ -145,6 +149,52 @@ export class WorkflowService {
       orderBy: { createdAt: 'desc' },
     });
   }
+  async approvalPolicies(org: string) {
+    const saved = await this.db.approvalPolicy.findMany({
+      where: { organizationId: org },
+      select: { entityType: true, allowSelfApproval: true },
+    });
+    const byType = new Map(saved.map((policy) => [policy.entityType, policy.allowSelfApproval]));
+    return APPROVAL_POLICY_ENTITY_TYPES.map((entityType) => ({
+      entityType,
+      allowSelfApproval: byType.get(entityType) ?? false,
+    }));
+  }
+  updateApprovalPolicy(org: string, actorId: string, d: ApprovalPolicyDto) {
+    return this.db.$transaction(async (tx) => {
+      const where = {
+        organizationId_entityType: { organizationId: org, entityType: d.entityType },
+      };
+      const previous = await tx.approvalPolicy.findUnique({
+        where,
+        select: { id: true, allowSelfApproval: true },
+      });
+      const updated = await tx.approvalPolicy.upsert({
+        where,
+        create: {
+          organizationId: org,
+          entityType: d.entityType,
+          allowSelfApproval: d.allowSelfApproval,
+        },
+        update: { allowSelfApproval: d.allowSelfApproval },
+      });
+      await tx.auditLog.create({
+        data: {
+          organizationId: org,
+          actorId,
+          action: 'APPROVAL_POLICY_UPDATED',
+          entityType: 'ApprovalPolicy',
+          entityId: updated.id,
+          metadata: {
+            approvalType: d.entityType,
+            previousAllowSelfApproval: previous?.allowSelfApproval ?? false,
+            allowSelfApproval: d.allowSelfApproval,
+          },
+        },
+      });
+      return updated;
+    });
+  }
   async createApproval(org: string, requestedBy: string, d: ApprovalDto) {
     await this.validateEntity(org, d.entityType, d.entityId, d.reference);
     const approval = await this.db.approvalRequest.create({
@@ -169,20 +219,27 @@ export class WorkflowService {
     });
     return approval;
   }
-  async decide(org: string, id: string, actorRole: string, d: ApprovalDecisionDto) {
+  async decide(org: string, id: string, actor: AuthUser, d: ApprovalDecisionDto) {
     const approval = await this.approval(org, id);
     if (approval.status !== 'PENDING')
       throw new BadRequestException('Only pending requests can be decided');
-    if (!['OWNER', 'ADMIN'].includes(actorRole) && approval.assignedRole !== actorRole)
+    if (
+      !['OWNER', 'ADMIN'].includes(actor.role) &&
+      approval.assignedRole !== actor.role &&
+      !actor.permissions?.includes('approvals.review')
+    )
       throw new BadRequestException(
         `This request is assigned to the ${approval.assignedRole.toLowerCase()} role`,
       );
+    if (d.status === 'APPROVED')
+      await assertMakerChecker(this.db, org, approval.entityType, approval.requestedBy, actor.email);
     const updated = await this.db.approvalRequest.update({
       where: { id },
       data: {
         status: d.status,
         decisionNote: d.decisionNote?.trim() || undefined,
         decidedAt: new Date(),
+        decidedBy: actor.email,
       },
     });
     await this.db.appNotification.create({

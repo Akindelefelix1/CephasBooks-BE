@@ -93,3 +93,11 @@ export function requireCreditOverride(
   if (!authorized) throw new ForbiddenException('You are not authorized to approve a credit limit exception');
   if (!reason?.trim()) throw new BadRequestException('An approval reason is required for a credit limit exception');
 }
+
+export function requireCreditLimitPermission(actor: { role: string; permissions?: string[] }) {
+  if (
+    !['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(actor.role) &&
+    actor.permissions?.includes('credit.limit.approve') !== true
+  )
+    throw new ForbiddenException('You are not authorized to change customer credit limits');
+}

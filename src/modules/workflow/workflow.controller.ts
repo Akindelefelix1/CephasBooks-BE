@@ -18,6 +18,7 @@ import { RolesGuard } from '../../common/guards/roles.guard.ts';
 import {
   ApprovalDecisionDto,
   ApprovalDto,
+  ApprovalPolicyDto,
   DocumentDto,
   DocumentStatusDto,
   NotificationDto,
@@ -87,6 +88,16 @@ export class WorkflowController {
   @Get('approvals') approvals(@CurrentUser() u: AuthUser, @Query() q: Record<string, string>) {
     return this.service.approvals(u.organizationId, q);
   }
+  @Roles(Role.OWNER, Role.ADMIN)
+  @Get('approval-policies')
+  approvalPolicies(@CurrentUser() u: AuthUser) {
+    return this.service.approvalPolicies(u.organizationId);
+  }
+  @Roles(Role.OWNER, Role.ADMIN)
+  @Patch('approval-policies')
+  updateApprovalPolicy(@CurrentUser() u: AuthUser, @Body() d: ApprovalPolicyDto) {
+    return this.service.updateApprovalPolicy(u.organizationId, u.sub, d);
+  }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT, Role.MEMBER) @Post('approvals') createApproval(
     @CurrentUser() u: AuthUser,
     @Body() d: ApprovalDto,
@@ -100,7 +111,7 @@ export class WorkflowController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() d: ApprovalDecisionDto,
   ) {
-    return this.service.decide(u.organizationId, id, u.role, d);
+    return this.service.decide(u.organizationId, id, u, d);
   }
   @Get('notifications') notifications(
     @CurrentUser() u: AuthUser,

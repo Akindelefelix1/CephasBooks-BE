@@ -45,6 +45,7 @@ describe('InvoicesService', () => {
     const data = (create.mock.calls[0]?.[0] as { data: Record<string, unknown> }).data;
     expect(data.paymentTerms).toBe('Net 30');
     expect(data.paymentTermsDays).toBe(30);
+    expect(data.createdById).toBe('actor-a');
   });
 
   it('rejects due dates and periods that conflict with the selected preset terms', async () => {

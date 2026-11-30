@@ -5,6 +5,7 @@ import { CreateInvoiceDto } from './dto/create-invoice.dto.ts';
 import { WorkflowService } from '../workflow/workflow.service.ts';
 import { MailService } from '../mail/mail.service.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
+import { assertMakerChecker } from '../../common/approval-separation.ts';
 import { postAutomaticJournal } from '../../common/automatic-accounting.ts';
 import { customerCreditExposure, lockCustomerCredit, requireCreditOverride } from '../customers/customer-credit.ts';
 import {
@@ -151,6 +152,7 @@ export class InvoicesService {
         organizationId,
         branchId: dto.branchId ?? customer.branchId,
         customerId: dto.customerId,
+        createdById: actor.id,
         projectId: dto.projectId,
         number,
         status: 'DRAFT',
@@ -241,11 +243,23 @@ export class InvoicesService {
         const exposure = await customerCreditExposure(tx, organizationId, current.customerId);
         const invoiceBalance = Prisma.Decimal.max(new Prisma.Decimal(0), current.total.sub(current.paidAmount).sub(current.creditedAmount));
         if (exposure.add(invoiceBalance).gt(current.customer.creditLimit)) {
-          requireCreditOverride(actor, approval.creditLimitOverride, approval.creditLimitOverrideReason);
+          requireCreditOverride(
+            actor,
+            approval.creditLimitOverride,
+            approval.creditLimitOverrideReason,
+          );
+          await assertMakerChecker(
+            tx,
+            organizationId,
+            'CREDIT_OVERRIDE',
+            current.createdById,
+            actor.id,
+          );
           await tx.customerCreditOverrideApproval.create({
             data: {
               organizationId,
               customerId: current.customerId,
+              requestedById: current.createdById,
               approverId: actor.id,
               targetType: 'INVOICE',
               targetId: current.id,

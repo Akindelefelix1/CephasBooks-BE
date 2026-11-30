@@ -18,6 +18,18 @@ import {
   Min,
 } from 'class-validator';
 
+export const APPROVAL_POLICY_ENTITY_TYPES = [
+  'INVOICE',
+  'BILL',
+  'EXPENSE',
+  'PURCHASE_ORDER',
+  'PURCHASE_REQUEST',
+  'STOCK_ADJUSTMENT',
+  'CREDIT_OVERRIDE',
+  'PROJECT',
+  'MANUAL',
+] as const;
+
 export class DocumentDto {
   @IsString() @IsNotEmpty() @MaxLength(180) name!: string;
   @IsString() @IsNotEmpty() @MaxLength(60) category!: string;
@@ -49,6 +61,11 @@ export class ApprovalDecisionDto {
   @IsIn([ApprovalStatus.APPROVED, ApprovalStatus.REJECTED, ApprovalStatus.CANCELLED])
   status!: ApprovalStatus;
   @IsOptional() @IsString() @MaxLength(500) decisionNote?: string;
+}
+export class ApprovalPolicyDto {
+  @IsIn(APPROVAL_POLICY_ENTITY_TYPES)
+  entityType!: (typeof APPROVAL_POLICY_ENTITY_TYPES)[number];
+  @IsBoolean() allowSelfApproval!: boolean;
 }
 export class NotificationDto {
   @IsString() @IsNotEmpty() @MaxLength(120) title!: string;

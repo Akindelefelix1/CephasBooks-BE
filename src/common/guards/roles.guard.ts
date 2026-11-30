@@ -3,6 +3,7 @@ import { Reflector } from '@nestjs/core';
 import { Role } from '@prisma/client';
 import { ROLES_KEY } from '../decorators/roles.decorator.ts';
 import type { AuthUser } from '../decorators/current-user.decorator.ts';
+import { MANAGER_ROLES } from '../role-permissions.ts';
 
 @Injectable()
 export class RolesGuard implements CanActivate {
@@ -16,10 +17,14 @@ export class RolesGuard implements CanActivate {
       .switchToHttp()
       .getRequest<{ user: AuthUser; method: string; url: string }>();
     const user = request.user;
-    if (!user.customRoleId) return !roles?.length || roles.includes(user.role as Role);
-    // An endpoint explicitly reserved to the owner can never be delegated by a
-    // custom access level (for example organisation deletion).
-    if (roles?.length === 1 && roles[0] === Role.OWNER) return false;
+    const role = user.role as Role;
+    const managerRole = MANAGER_ROLES.has(role);
+    if (!user.customRoleId && !managerRole) return !roles?.length || roles.includes(role);
+    if (/\/workflow\/approval-policies(?:\/|\?|$)/.test(request.url))
+      return !user.customRoleId && (role === Role.OWNER || role === Role.ADMIN);
+    if (roles?.length === 1 && roles[0] === Role.OWNER)
+      return role === Role.OWNER && !user.customRoleId;
+    if (!user.customRoleId && roles?.includes(role)) return true;
     // POS sales need a read-only catalogue and warehouse list to select stock.
     // This does not grant access to inventory mutations or expose inventory UI.
     if (

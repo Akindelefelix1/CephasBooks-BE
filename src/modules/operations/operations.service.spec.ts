@@ -605,9 +605,9 @@ describe('OperationsService', () => {
         findFirst: jest.fn().mockResolvedValue({ id: 'adjustment', status: 'DRAFT' }),
       },
     } as never);
-    await expect(service.adjustmentStatus('org-a', 'adjustment', 'DRAFT')).rejects.toBeInstanceOf(
-      BadRequestException,
-    );
+    await expect(
+      service.adjustmentStatus('org-a', 'adjustment', 'DRAFT', 'approver@example.com'),
+    ).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('does not update a project from another organization', async () => {
@@ -638,6 +638,46 @@ describe('OperationsService', () => {
     } as never);
 
     await expect(service.taxRates('org-a', true)).resolves.toEqual(rates);
+  });
+
+  it('does not create an empty revision when a rate is updated on its start date', async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const current = {
+      id: 'tax-rate',
+      countryCode: 'NG',
+      jurisdiction: null,
+      name: 'Standard VAT',
+      rate: new Prisma.Decimal(7.5),
+      description: null,
+      isActive: true,
+      isDefault: false,
+      version: 1,
+      effectiveFrom: new Date(`${today}T00:00:00.000Z`),
+    };
+    const revisionCreate = jest.fn();
+    const tx = {
+      $queryRaw: jest.fn(),
+      taxRate: {
+        findFirst: jest.fn().mockResolvedValue(current),
+        update: jest.fn().mockResolvedValue({ ...current, version: 2 }),
+      },
+      taxRateRevision: { create: revisionCreate },
+      auditLog: { create: jest.fn() },
+    };
+    const service = new OperationsService({
+      $transaction: jest
+        .fn()
+        .mockImplementation((operation: (client: typeof tx) => unknown) => operation(tx)),
+    } as never);
+
+    await service.updateTaxRate(
+      'org-a',
+      'tax-rate',
+      { name: current.name, rate: 7.5, effectiveFrom: today, isDefault: false },
+      { sub: 'user-a' } as never,
+    );
+
+    expect(revisionCreate).not.toHaveBeenCalled();
   });
 
   it('normalizes project dates and tasks before writing them with Prisma', async () => {

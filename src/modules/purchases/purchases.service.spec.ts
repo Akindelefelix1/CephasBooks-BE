@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { jest } from '@jest/globals';
 import { Prisma } from '@prisma/client';
 import { PurchasesService } from './purchases.service.ts';
@@ -12,7 +12,7 @@ describe('PurchasesService', () => {
         findUniqueOrThrow: jest.fn().mockResolvedValue({ baseCurrency: 'GHS' }),
       },
     } as never);
-    await service.createRequest('org-a', {
+    await service.createRequest('org-a', 'ada@example.com', {
       number: 'PR-1',
       requestedBy: 'Ada',
       requiredDate: '2026-09-20',
@@ -20,12 +20,13 @@ describe('PurchasesService', () => {
     });
     const data = (
       create.mock.calls[0]?.[0] as {
-        data: { total: Prisma.Decimal; status: string; currency: string };
+        data: { total: Prisma.Decimal; status: string; currency: string; requestedBy: string };
       }
     ).data;
     expect(data.total.toString()).toBe('215');
     expect(data.status).toBe('PENDING');
     expect(data.currency).toBe('GHS');
+    expect(data.requestedBy).toBe('ada@example.com');
   });
 
   it('rejects supplier payments above the outstanding bill balance', async () => {
@@ -44,7 +45,7 @@ describe('PurchasesService', () => {
         .mockImplementation((operation: (client: typeof tx) => unknown) => operation(tx)),
     } as never);
     await expect(
-      service.createPayment('org-a', {
+      service.createPayment('org-a', 'processor@example.com', {
         billId: 'bill',
         reference: 'PAY-1',
         paymentDate: '2026-09-15',
@@ -52,6 +53,57 @@ describe('PurchasesService', () => {
         method: 'Cash',
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('prevents a bill creator from approving their own bill by default', async () => {
+    const service = new PurchasesService({
+      bill: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'bill',
+          status: 'DRAFT',
+          paidAmount: new Prisma.Decimal(0),
+          createdBy: 'maker@example.com',
+        }),
+      },
+      approvalPolicy: { findUnique: jest.fn().mockResolvedValue(null) },
+    } as never);
+
+    await expect(
+      service.billStatus('org-a', 'bill', 'APPROVED', 'maker@example.com'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('keeps bill payment processing separate from the bill creator and approver', async () => {
+    const createPayment = jest.fn();
+    const tx = {
+      bill: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'bill',
+          total: new Prisma.Decimal(100),
+          paidAmount: new Prisma.Decimal(0),
+          createdBy: 'maker@example.com',
+          approvedBy: 'approver@example.com',
+        }),
+      },
+      supplierPayment: { create: createPayment },
+    };
+    const transaction = jest
+      .fn()
+      .mockImplementation((operation: (client: typeof tx) => unknown) => operation(tx));
+    const service = new PurchasesService({
+      $transaction: transaction,
+    } as never);
+
+    await expect(
+      service.createPayment('org-a', 'approver@example.com', {
+        billId: 'bill',
+        reference: 'PAY-2',
+        paymentDate: '2026-09-15',
+        amount: 25,
+        method: 'Cash',
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(createPayment).not.toHaveBeenCalled();
   });
 
   it('uses the standard bill sequence when converting a purchase order', async () => {
@@ -84,7 +136,7 @@ describe('PurchasesService', () => {
         .mockImplementation((operation: (client: typeof tx) => unknown) => operation(tx)),
     } as never);
 
-    await service.orderToBill('org-a', 'order', {
+    await service.orderToBill('org-a', 'processor@example.com', 'order', {
       issueDate: '2026-09-28',
       dueDate: '2026-10-28',
     });
@@ -265,7 +317,7 @@ describe('PurchasesService', () => {
         .mockImplementation((operation: (client: typeof tx) => unknown) => operation(tx)),
     } as never);
     await expect(
-      service.createBill('org-1', {
+      service.createBill('org-1', 'maker@example.com', {
         supplierId: 'supplier-1',
         purchaseOrderId: 'order-1',
         number: 'BILL-2',

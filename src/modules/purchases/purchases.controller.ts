@@ -76,7 +76,7 @@ export class PurchasesController {
     @CurrentUser() u: AuthUser,
     @Body() d: RequestDto,
   ) {
-    return this.s.createRequest(u.organizationId, d);
+    return this.s.createRequest(u.organizationId, u.email, d);
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT, Role.APPROVER)
   @Patch('requests/:id/status')
@@ -85,7 +85,7 @@ export class PurchasesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() d: RequestStatusDto,
   ) {
-    return this.s.requestStatus(u.organizationId, id, d.status);
+    return this.s.requestStatus(u.organizationId, id, d.status, u.email);
   }
   @Get('orders') orders(@CurrentUser() u: AuthUser, @Query() q: Record<string, string>) {
     return this.s.orders(u.organizationId, q);
@@ -94,7 +94,7 @@ export class PurchasesController {
     @CurrentUser() u: AuthUser,
     @Body() d: OrderDto,
   ) {
-    return this.s.createOrder(u.organizationId, d);
+    return this.s.createOrder(u.organizationId, u.email, d);
   }
   @Get('goods-received-notes') goodsReceivedNotes(
     @CurrentUser() u: AuthUser,
@@ -122,7 +122,7 @@ export class PurchasesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() d: ConvertOrderDto,
   ) {
-    return this.s.orderToBill(u.organizationId, id, d);
+    return this.s.orderToBill(u.organizationId, u.email, id, d);
   }
   @Get('bills') bills(@CurrentUser() u: AuthUser, @Query() q: Record<string, string>) {
     return this.s.bills(u.organizationId, q);
@@ -131,7 +131,7 @@ export class PurchasesController {
     @CurrentUser() u: AuthUser,
     @Body() d: BillDto,
   ) {
-    return this.s.createBill(u.organizationId, d);
+    return this.s.createBill(u.organizationId, u.email, d);
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT, Role.APPROVER)
   @Patch('bills/:id/status')
@@ -140,7 +140,7 @@ export class PurchasesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() d: BillStatusDto,
   ) {
-    return this.s.billStatus(u.organizationId, id, d.status);
+    return this.s.billStatus(u.organizationId, id, d.status, u.email);
   }
   @Get('payments') payments(@CurrentUser() u: AuthUser, @Query() q: Record<string, string>) {
     return this.s.payments(u.organizationId, q);
@@ -149,7 +149,7 @@ export class PurchasesController {
     @CurrentUser() u: AuthUser,
     @Body() d: SupplierPaymentDto,
   ) {
-    return this.s.createPayment(u.organizationId, d);
+    return this.s.createPayment(u.organizationId, u.email, d);
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT) @Post('payments/:id/reverse') reversePayment(
     @CurrentUser() u: AuthUser,
@@ -170,7 +170,7 @@ export class PurchasesController {
     @CurrentUser() u: AuthUser,
     @Body() d: ExpenseDto,
   ) {
-    return this.s.createExpense(u.organizationId, d);
+    return this.s.createExpense(u.organizationId, u.email, d);
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT, Role.APPROVER)
   @Patch('expenses/:id/status')
@@ -179,6 +179,6 @@ export class PurchasesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() d: ExpenseStatusDto,
   ) {
-    return this.s.expenseStatus(u.organizationId, id, d.status);
+    return this.s.expenseStatus(u.organizationId, id, d.status, u.email);
   }
 }

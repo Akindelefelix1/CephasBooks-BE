@@ -4,6 +4,7 @@ import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { PrismaService } from '../../database/prisma.service.ts';
 import type { AuthUser } from '../../common/decorators/current-user.decorator.ts';
+import { SYSTEM_ROLE_PERMISSIONS } from '../../common/role-permissions.ts';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -26,11 +27,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (!membership?.user.isActive) throw new UnauthorizedException();
     return {
       ...payload,
+      email: membership.user.email,
       role: membership.role,
       customRoleId: membership.customRoleId ?? undefined,
       permissions: membership.customRole
         ? (membership.customRole.permissions as string[])
-        : undefined,
+        : SYSTEM_ROLE_PERMISSIONS[membership.role]
+          ? [...SYSTEM_ROLE_PERMISSIONS[membership.role]!]
+          : undefined,
     };
   }
 }

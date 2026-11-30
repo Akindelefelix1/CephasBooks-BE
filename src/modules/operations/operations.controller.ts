@@ -211,7 +211,7 @@ export class OperationsController {
     @CurrentUser() u: AuthUser,
     @Body() d: AdjustmentDto,
   ) {
-    return this.operations.createAdjustment(u.organizationId, d);
+    return this.operations.createAdjustment(u.organizationId, u.email, d);
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT, Role.APPROVER)
   @Patch('adjustments/:id/status')
@@ -220,7 +220,7 @@ export class OperationsController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() d: AdjustmentStatusDto,
   ) {
-    return this.operations.adjustmentStatus(u.organizationId, id, d.status);
+    return this.operations.adjustmentStatus(u.organizationId, id, d.status, u.email);
   }
   @Get('projects') projects(@CurrentUser() u: AuthUser, @Query() q: Record<string, string>) {
     return this.operations.projects(u.organizationId, q);

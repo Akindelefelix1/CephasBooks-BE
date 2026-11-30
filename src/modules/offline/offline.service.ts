@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Role } from '@prisma/client';
 import type { AuthUser } from '../../common/decorators/current-user.decorator.ts';
+import { MANAGER_ROLES } from '../../common/role-permissions.ts';
 import { PrismaService } from '../../database/prisma.service.ts';
 import { CustomersService } from '../customers/customers.service.ts';
 import { InvoicesService } from '../invoices/invoices.service.ts';
@@ -19,7 +20,7 @@ import { OrganizationsService } from '../organizations/organizations.service.ts'
 // Existing built-in roles may read the platform's GET endpoints; explicit
 // controller role restrictions are enforced separately below. Custom roles
 // continue to use their exact permission list.
-const SYSTEM_ROLE_PERMISSIONS: Record<Role, string[]> = {
+const SYSTEM_ROLE_PERMISSIONS: Partial<Record<Role, string[]>> = {
   OWNER: ['*'], ADMIN: ['*'], ACCOUNTANT: ['*'], APPROVER: ['*'], MEMBER: ['*'], AUDITOR: ['*'],
 };
 
@@ -41,7 +42,7 @@ export class OfflineService {
 
   async snapshot(user: AuthUser) {
     const org = user.organizationId;
-    const permissions = user.customRoleId
+    const permissions = user.customRoleId || MANAGER_ROLES.has(user.role as Role)
       ? user.permissions ?? []
       : SYSTEM_ROLE_PERMISSIONS[user.role as Role] ?? [];
     const can = (permission: string) => permissions.includes('*') || permissions.includes(permission);
@@ -234,6 +235,9 @@ export class OfflineService {
       load('dashboard.view', '/workflow/summary', () => workflow.summary(org, user.sub)),
       load('dashboard.view', '/workflow/documents?', () => workflow.documents(org, {})),
       load('approvals.review', '/workflow/approvals?', () => workflow.approvals(org, {})),
+      ...( ['OWNER', 'ADMIN'].includes(user.role)
+        ? [load('settings.manage', '/workflow/approval-policies', () => workflow.approvalPolicies(org))]
+        : []),
       loadAny(['dashboard.view', 'sales.view', 'purchases.view'], '/workflow/notifications?', () => workflow.notifications(org, user.sub, {})),
       loadAny(['dashboard.view', 'sales.view', 'purchases.view'], '/workflow/notifications/summary', () => workflow.notificationsSummary(org, user.sub)),
       load('settings.manage', '/workflow/rules?', () => workflow.rules(org, {})),

@@ -4,7 +4,11 @@ import { PrismaService } from '../../database/prisma.service.ts';
 import { CreateCustomerDto } from './dto/create-customer.dto.ts';
 import { UpdateCustomerDto } from './dto/update-customer.dto.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
-import { customerCreditExposure, lockCustomerCredit } from './customer-credit.ts';
+import {
+  customerCreditExposure,
+  lockCustomerCredit,
+  requireCreditLimitPermission,
+} from './customer-credit.ts';
 
 @Injectable()
 export class CustomersService {
@@ -29,9 +33,15 @@ export class CustomersService {
         meta: { page, limit, total, pages: Math.ceil(total / limit) },
       }));
   }
-  async create(organizationId: string, actorId: string, dto: CreateCustomerDto) {
+  async create(
+    organizationId: string,
+    actor: { sub: string; role: string; permissions?: string[] },
+    dto: CreateCustomerDto,
+  ) {
     await assertBranch(this.prisma, organizationId, dto.branchId);
     const { creditLimitReason, ...customerData } = dto;
+    if (new Prisma.Decimal(dto.creditLimit ?? 0).gt(0))
+      requireCreditLimitPermission(actor);
     return this.prisma.$transaction(async (tx) => {
       const customer = await tx.customer.create({ data: { ...customerData, organizationId } });
       if (customer.creditLimit.gt(0))
@@ -39,7 +49,7 @@ export class CustomersService {
           data: {
             organizationId,
             customerId: customer.id,
-            actorId,
+            actorId: actor.sub,
             previousLimit: 0,
             newLimit: customer.creditLimit,
             reason: creditLimitReason?.trim() || 'Initial credit limit assigned when customer was created.',
@@ -107,7 +117,12 @@ export class CustomersService {
       orderBy: [{ paymentDate: 'desc' }, { createdAt: 'desc' }],
     });
   }
-  async update(organizationId: string, id: string, actorId: string, dto: UpdateCustomerDto) {
+  async update(
+    organizationId: string,
+    id: string,
+    actor: { sub: string; role: string; permissions?: string[] },
+    dto: UpdateCustomerDto,
+  ) {
     const { creditLimitReason, creditLimit, ...customerData } = dto;
     return this.prisma.$transaction(async (tx) => {
       if (creditLimit !== undefined) await lockCustomerCredit(tx, organizationId, id);
@@ -115,6 +130,7 @@ export class CustomersService {
       if (!current) throw new NotFoundException('Customer not found');
       const limitChanged = creditLimit !== undefined &&
         !new Prisma.Decimal(creditLimit).equals(current.creditLimit);
+      if (limitChanged) requireCreditLimitPermission(actor);
       if (limitChanged && !creditLimitReason?.trim())
         throw new BadRequestException('A reason is required when adjusting the customer credit limit');
       const updated = await tx.customer.update({
@@ -126,7 +142,7 @@ export class CustomersService {
           data: {
             organizationId,
             customerId: id,
-            actorId,
+            actorId: actor.sub,
             previousLimit: current.creditLimit,
             newLimit: new Prisma.Decimal(creditLimit!),
             reason: creditLimitReason!.trim(),
