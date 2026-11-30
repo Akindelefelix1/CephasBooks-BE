@@ -84,23 +84,6 @@ export class ReconcileTransactionDto {
   @IsEnum(ReconciliationStatus)
   status!: ReconciliationStatus;
 }
-export class ImportTransactionsDto {
-  @ApiProperty() @IsUUID() bankAccountId!: string;
-  @ApiPropertyOptional({ description: 'Legacy CSV with date,description,reference,type,amount columns' })
-  @IsOptional()
-  @IsString()
-  @MaxLength(2 * 1024 * 1024)
-  csv?: string;
-  @ApiPropertyOptional({ type: [ImportBankTransactionDto] })
-  @IsOptional()
-  @IsArray()
-  @ArrayMinSize(1)
-  @ArrayMaxSize(1000)
-  @ValidateNested({ each: true })
-  @Type(() => ImportBankTransactionDto)
-  transactions?: ImportBankTransactionDto[];
-}
-
 export class ImportBankTransactionDto {
   @ApiProperty() @IsDateString() transactionDate!: string;
   @ApiProperty() @IsString() @IsNotEmpty() @MaxLength(240) description!: string;
@@ -110,6 +93,26 @@ export class ImportBankTransactionDto {
   @IsEnum(BankTransactionType)
   type!: BankTransactionType;
   @ApiProperty() @Type(() => Number) @IsNumber() @Min(0.01) amount!: number;
+}
+
+export class ImportTransactionsDto {
+  @ApiProperty() @IsUUID() bankAccountId!: string;
+  @ApiPropertyOptional({ description: 'Legacy CSV with date,description,reference,type,amount columns' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2 * 1024 * 1024)
+  csv?: string;
+  @ApiPropertyOptional({
+    type: [ImportBankTransactionDto],
+    description: 'Validated transaction rows mapped from CSV data (maximum 1,000).',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(1000)
+  @ValidateNested({ each: true })
+  @Type(() => ImportBankTransactionDto)
+  transactions?: ImportBankTransactionDto[];
 }
 
 export class CreateTransferDto {

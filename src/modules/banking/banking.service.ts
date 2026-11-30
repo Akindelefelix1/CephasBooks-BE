@@ -24,6 +24,8 @@ type ImportRow = Pick<
 >;
 
 function parseLegacyImportCsv(csv: string): ImportRow[] {
+  if (csv.length > 2 * 1024 * 1024)
+    throw new BadRequestException('CSV files must be 2 MB or smaller');
   const records: string[][] = [];
   let record: string[] = [];
   let field = '';
@@ -220,13 +222,15 @@ export class BankingService {
     if (!name) throw new BadRequestException('Account name is required');
     const openingBalance = new Prisma.Decimal(dto.openingBalance);
     const currency =
-      dto.currency?.trim().toUpperCase() ??
+      dto.currency?.trim().toUpperCase() ||
       (
         await this.prisma.organization.findUniqueOrThrow({
           where: { id: organizationId },
           select: { baseCurrency: true },
         })
       ).baseCurrency;
+    if (!/^[A-Z]{3}$/.test(currency))
+      throw new BadRequestException('Currency must be a three-letter code');
     return this.serializable(async (tx) => {
       const account = await tx.bankAccount.create({
         data: {

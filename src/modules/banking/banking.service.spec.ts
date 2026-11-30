@@ -107,6 +107,87 @@ describe('BankingService', () => {
     expect(transaction).not.toHaveBeenCalled();
   });
 
+  it('rejects duplicate mapped rows before starting an import transaction', async () => {
+    const transaction = jest.fn();
+    const service = new BankingService({
+      bankAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'account', isActive: true }) },
+      $transaction: transaction,
+    } as never);
+    const row = {
+      transactionDate: '2026-09-15',
+      name: 'Customer payment',
+      description: 'Customer payment',
+      reference: 'receipt-1',
+      type: 'MONEY_IN' as const,
+      amount: 125,
+    };
+    await expect(
+      service.importTransactions('org-a', {
+        bankAccountId: 'account',
+        transactions: [row, { ...row }],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('imports mapped transactions and posts their accounting journal atomically', async () => {
+    const createdData: Array<Record<string, unknown>> = [];
+    const createTransaction = jest.fn().mockImplementation(
+      (input: { data: Record<string, unknown> }) => {
+        createdData.push(input.data);
+        return Promise.resolve({ ...input.data, id: 'imported-transaction' });
+      },
+    );
+    const tx = {
+      bankTransaction: {
+        count: jest.fn().mockResolvedValue(0),
+        create: createTransaction,
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      bankAccount: {
+        findFirst: jest.fn().mockResolvedValue({ openingBalance: new Prisma.Decimal(0) }),
+        update: jest.fn(),
+      },
+      journal: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'journal' }),
+      },
+      ledgerAccount: {
+        upsert: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([{ id: 'cash', code: '1000' }, { id: 'uncategorized', code: '9999' }]),
+      },
+    };
+    const transaction = jest.fn().mockImplementation((operation) => operation(tx));
+    const service = new BankingService({
+      bankAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'account', isActive: true }) },
+      $transaction: transaction,
+    } as never);
+    const result = await service.importTransactions('org-a', {
+      bankAccountId: 'account',
+      transactions: [
+        {
+          transactionDate: '2026-09-15',
+          name: 'Customer payment',
+          description: 'Customer payment',
+          reference: 'receipt-1',
+          type: 'MONEY_IN',
+          amount: 125,
+        },
+      ],
+    });
+    expect(result).toEqual({ imported: 1 });
+    expect(createdData).toHaveLength(1);
+    expect(createdData[0]).toMatchObject({
+      organizationId: 'org-a',
+      bankAccountId: 'account',
+      transactionDate: new Date('2026-09-15'),
+      description: 'Customer payment',
+    });
+    expect(createdData[0]?.importFingerprint).toEqual(expect.stringMatching(/^[a-f0-9]{64}$/));
+    expect(tx.journal.create).toHaveBeenCalledTimes(1);
+    expect(transaction).toHaveBeenCalledTimes(1);
+  });
+
   it('excludes reversed records from transaction lists', async () => {
     const findMany = jest.fn().mockResolvedValue([]),
       count = jest.fn().mockResolvedValue(0);
