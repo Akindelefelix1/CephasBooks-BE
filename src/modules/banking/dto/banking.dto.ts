@@ -3,23 +3,26 @@ import { BankAccountType, BankTransactionType, ReconciliationStatus } from '@pri
 import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
+  ArrayMaxSize,
   IsArray,
   IsBoolean,
   IsDateString,
   IsEnum,
+  IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
   IsUUID,
   IsUrl,
   Length,
+  Matches,
   MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
 
 export class CreateBankAccountDto {
-  @ApiProperty() @IsString() @MaxLength(120) name!: string;
+  @ApiProperty() @IsString() @IsNotEmpty() @MaxLength(120) name!: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) bankName?: string;
   @ApiProperty({ enum: BankAccountType }) @IsEnum(BankAccountType) accountType!: BankAccountType;
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(4, 4) accountNumberLast4?: string;
@@ -27,6 +30,7 @@ export class CreateBankAccountDto {
   @IsOptional()
   @IsString()
   @Length(3, 3)
+  @Matches(/^[A-Za-z]{3}$/)
   currency?: string;
   @ApiPropertyOptional({ default: 0 }) @Type(() => Number) @IsNumber() openingBalance = 0;
 }
@@ -82,9 +86,30 @@ export class ReconcileTransactionDto {
 }
 export class ImportTransactionsDto {
   @ApiProperty() @IsUUID() bankAccountId!: string;
-  @ApiProperty({ description: 'CSV with date,description,reference,type,amount columns' })
+  @ApiPropertyOptional({ description: 'Legacy CSV with date,description,reference,type,amount columns' })
+  @IsOptional()
   @IsString()
-  csv!: string;
+  @MaxLength(2 * 1024 * 1024)
+  csv?: string;
+  @ApiPropertyOptional({ type: [ImportBankTransactionDto] })
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(1000)
+  @ValidateNested({ each: true })
+  @Type(() => ImportBankTransactionDto)
+  transactions?: ImportBankTransactionDto[];
+}
+
+export class ImportBankTransactionDto {
+  @ApiProperty() @IsDateString() transactionDate!: string;
+  @ApiProperty() @IsString() @IsNotEmpty() @MaxLength(240) description!: string;
+  @ApiProperty() @IsString() @IsNotEmpty() @MaxLength(160) name!: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(100) reference?: string;
+  @ApiProperty({ enum: BankTransactionType })
+  @IsEnum(BankTransactionType)
+  type!: BankTransactionType;
+  @ApiProperty() @Type(() => Number) @IsNumber() @Min(0.01) amount!: number;
 }
 
 export class CreateTransferDto {
