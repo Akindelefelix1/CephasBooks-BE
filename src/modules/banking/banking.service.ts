@@ -12,10 +12,82 @@ import {
   CreateBankTransactionDto,
   CreateBankTransactionsDto,
   CreateTransferDto,
+  ImportBankTransactionDto,
   ImportTransactionsDto,
   UpdateBankAccountDto,
   UpdateBankTransactionDto,
 } from './dto/banking.dto.ts';
+
+type ImportRow = Pick<
+  ImportBankTransactionDto,
+  'transactionDate' | 'name' | 'description' | 'reference' | 'type' | 'amount'
+>;
+
+function parseLegacyImportCsv(csv: string): ImportRow[] {
+  const records: string[][] = [];
+  let record: string[] = [];
+  let field = '';
+  let quoted = false;
+  const text = csv.replace(/^\uFEFF/, '');
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index]!;
+    if (character === '"') {
+      if (quoted && text[index + 1] === '"') {
+        field += '"';
+        index++;
+      } else if (quoted) quoted = false;
+      else if (!field) quoted = true;
+      else field += character;
+    } else if (character === ',' && !quoted) {
+      record.push(field.trim());
+      field = '';
+    } else if ((character === '\r' || character === '\n') && !quoted) {
+      if (character === '\r' && text[index + 1] === '\n') index++;
+      record.push(field.trim());
+      if (record.some((value) => value !== '')) records.push(record);
+      record = [];
+      field = '';
+    } else field += character;
+  }
+  if (quoted) throw new BadRequestException('CSV contains an unclosed quoted field');
+  record.push(field.trim());
+  if (record.some((value) => value !== '')) records.push(record);
+  if (records.length < 2)
+    throw new BadRequestException('CSV must contain a header and at least one transaction');
+  if (records.length - 1 > 1000)
+    throw new BadRequestException('Import up to 1000 transactions per file');
+
+  const headers = records[0]!.map((value) => value.toLowerCase());
+  if (['date', 'description', 'type', 'amount'].some((name) => !headers.includes(name)))
+    throw new BadRequestException('CSV headers must include date, description, type and amount');
+  const rows: ImportRow[] = [];
+  for (const [index, values] of records.slice(1).entries()) {
+    const value = (name: string) => values[headers.indexOf(name)] ?? '';
+    const amount = Number(value('amount').replace(/[^0-9.-]/g, ''));
+    const transactionDate = value('date');
+    const description = value('description');
+    const type = value('type').toUpperCase().replace(/\s+/g, '_') as BankTransactionType;
+    if (
+      !description ||
+      description.length > 240 ||
+      !Object.values(BankTransactionType).includes(type) ||
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      amount >= 1e15 ||
+      Number.isNaN(Date.parse(transactionDate))
+    )
+      throw new BadRequestException(`Invalid CSV row ${index + 2}`);
+    rows.push({
+      transactionDate,
+      name: value('name') || description,
+      description,
+      reference: value('reference') || undefined,
+      type,
+      amount,
+    });
+  }
+  return rows;
+}
 
 @Injectable()
 export class BankingService {
@@ -143,9 +215,12 @@ export class BankingService {
   }
 
   async createAccount(organizationId: string, dto: CreateBankAccountDto) {
+    const name = dto.name.trim();
+    const bankName = dto.bankName?.trim() || undefined;
+    if (!name) throw new BadRequestException('Account name is required');
     const openingBalance = new Prisma.Decimal(dto.openingBalance);
     const currency =
-      dto.currency?.toUpperCase() ??
+      dto.currency?.trim().toUpperCase() ??
       (
         await this.prisma.organization.findUniqueOrThrow({
           where: { id: organizationId },
@@ -156,6 +231,8 @@ export class BankingService {
       const account = await tx.bankAccount.create({
         data: {
           ...dto,
+          name,
+          bankName,
           currency,
           openingBalance,
           currentBalance: openingBalance,
@@ -519,61 +596,57 @@ export class BankingService {
   }
 
   async importTransactions(organizationId: string, dto: ImportTransactionsDto) {
-    await this.account(organizationId, dto.bankAccountId);
-    const lines = dto.csv
-      .replace(/^\uFEFF/, '')
-      .split(/\r?\n/)
-      .filter(Boolean);
-    if (lines.length < 2)
-      throw new BadRequestException('CSV must contain a header and at least one transaction');
-    const headers = lines[0]!.split(',').map((x) => x.trim().toLowerCase());
-    if (['date', 'description', 'type', 'amount'].some((x) => !headers.includes(x)))
-      throw new BadRequestException('CSV headers must include date, description, type and amount');
+    const account = await this.account(organizationId, dto.bankAccountId);
+    if (!account.isActive) throw new BadRequestException('Bank account is archived');
+    const hasCsv = typeof dto.csv === 'string';
+    const hasTransactions = Array.isArray(dto.transactions);
+    if (hasCsv === hasTransactions)
+      throw new BadRequestException('Provide either CSV data or mapped transactions');
+    const sourceRows = hasCsv ? parseLegacyImportCsv(dto.csv!) : dto.transactions!;
+    if (!sourceRows.length) throw new BadRequestException('No transactions were provided');
+    if (sourceRows.length > 1000)
+      throw new BadRequestException('Import up to 1000 transactions per request');
     const parsed: Array<CreateBankTransactionDto & { importFingerprint: string }> = [];
-    for (const line of lines.slice(1)) {
-      const values: string[] = [];
-      let current = '',
-        quoted = false;
-      for (let index = 0; index < line.length; index++) {
-        const char = line[index];
-        if (char === '"' && line[index + 1] === '"' && quoted) {
-          current += '"';
-          index++;
-        } else if (char === '"') quoted = !quoted;
-        else if (char === ',' && !quoted) {
-          values.push(current.trim());
-          current = '';
-        } else current += char;
-      }
-      values.push(current.trim());
-      const value = (name: string) => values[headers.indexOf(name)] ?? '';
-      const type = value('type').toUpperCase().replace(/\s+/g, '_') as BankTransactionType;
-      const amount = Number(value('amount').replace(/[^0-9.-]/g, ''));
+    const fingerprints = new Set<string>();
+    for (const [index, row] of sourceRows.entries()) {
+      const description = row.description.trim();
+      const type = row.type;
+      const amount = Number(row.amount);
+      const transactionDate = row.transactionDate.trim();
       if (
-        !value('description') ||
+        !description ||
+        description.length > 240 ||
         !Object.values(BankTransactionType).includes(type) ||
-        amount <= 0 ||
-        Number.isNaN(Date.parse(value('date')))
+        !Number.isFinite(amount) ||
+        amount < 0.01 ||
+        amount >= 1e15 ||
+        Number.isNaN(Date.parse(transactionDate)) ||
+        !row.name.trim() ||
+        row.name.length > 160 ||
+        (row.reference?.length ?? 0) > 100
       )
-        throw new BadRequestException(`Invalid CSV row ${parsed.length + 2}`);
+        throw new BadRequestException(`Invalid import row ${index + 2}`);
       const fingerprint = createHash('sha256')
         .update(
           [
             dto.bankAccountId,
-            value('date'),
-            value('description'),
-            value('reference'),
+            transactionDate,
+            description,
+            row.reference ?? '',
             type,
             amount,
           ].join('|'),
         )
         .digest('hex');
+      if (fingerprints.has(fingerprint))
+        throw new BadRequestException(`Import contains a duplicate transaction on row ${index + 2}`);
+      fingerprints.add(fingerprint);
       parsed.push({
         bankAccountId: dto.bankAccountId,
-        transactionDate: value('date'),
-        name: value('name') || value('description'),
-        description: value('description'),
-        reference: value('reference') || undefined,
+        transactionDate,
+        name: row.name.trim(),
+        description,
+        reference: row.reference?.trim() || undefined,
         type,
         amount,
         importFingerprint: fingerprint,
