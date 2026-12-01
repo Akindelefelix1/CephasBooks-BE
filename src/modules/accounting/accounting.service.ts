@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { FinanceRecordKind, LedgerAccountType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service.ts';
 import { postAutomaticJournal } from '../../common/automatic-accounting.ts';
@@ -43,6 +43,7 @@ const defaults: [string, string, LedgerAccountType][] = [
 ];
 @Injectable()
 export class AccountingService {
+  private readonly logger = new Logger(AccountingService.name);
   constructor(private readonly db: PrismaService) {}
   private async seed(org: string) {
     for (const [code, name, type] of defaults)
@@ -295,8 +296,9 @@ export class AccountingService {
       Number.isInteger(Number(value.usefulLifeYears)) &&
       ['STRAIGHT_LINE', 'REDUCING_BALANCE'].includes(String(value.method)) &&
       ['MONTHLY', 'QUARTERLY', 'ANNUALLY'].includes(String(value.frequency)) &&
-      (value.reducingBalanceRate === undefined || (Number.isFinite(Number(value.reducingBalanceRate)) && Number(value.reducingBalanceRate) > 0 && Number(value.reducingBalanceRate) <= 100));
-    return valid ? value as unknown as AssetDepreciationSettings : null;
+      (value.reducingBalanceRate === undefined || (Number.isFinite(Number(value.reducingBalanceRate)) && Number(value.reducingBalanceRate) > 0 && Number(value.reducingBalanceRate) <= 100)) &&
+      (value.autoPost === undefined || typeof value.autoPost === 'boolean');
+    return valid ? { ...value, autoPost: value.autoPost === true } as AssetDepreciationSettings : null;
   }
   private validateDepreciationSettings(value: Record<string, unknown>, cost: number) {
     const residualValue = Number(value.residualValue);
@@ -305,6 +307,7 @@ export class AccountingService {
     const frequency = String(value.frequency);
     const reducingBalanceRate = value.reducingBalanceRate === undefined || value.reducingBalanceRate === ''
       ? undefined : Number(value.reducingBalanceRate);
+    const autoPost = value.autoPost === undefined ? false : value.autoPost;
     if (!Number.isFinite(residualValue) || residualValue < 0 || residualValue >= cost)
       throw new BadRequestException('Residual value must be at least zero and less than the acquisition cost');
     if (!Number.isInteger(usefulLifeYears) || usefulLifeYears < 1 || usefulLifeYears > 100)
@@ -313,10 +316,12 @@ export class AccountingService {
       throw new BadRequestException('Select a valid depreciation method');
     if (!['MONTHLY', 'QUARTERLY', 'ANNUALLY'].includes(frequency))
       throw new BadRequestException('Select a valid depreciation frequency');
+    if (typeof autoPost !== 'boolean')
+      throw new BadRequestException('Automatic depreciation posting must be enabled or disabled');
     if (method === 'REDUCING_BALANCE' && reducingBalanceRate !== undefined &&
       (!Number.isFinite(reducingBalanceRate) || reducingBalanceRate <= 0 || reducingBalanceRate > 100))
       throw new BadRequestException('Reducing balance rate must be greater than zero and no more than 100%');
-    return { residualValue, usefulLifeYears, method, frequency, ...(reducingBalanceRate === undefined ? {} : { reducingBalanceRate }) } as AssetDepreciationSettings;
+    return { residualValue, usefulLifeYears, method, frequency, autoPost, ...(reducingBalanceRate === undefined ? {} : { reducingBalanceRate }) };
   }
   private schedule(asset: { id: string; startDate: Date; amount: Prisma.Decimal }, settings: AssetDepreciationSettings, entries: Array<{ periodEnd: Date; amount: Prisma.Decimal; accumulatedDepreciation: Prisma.Decimal; carryingAmount: Prisma.Decimal; status: string; journalId: string | null }>, throughDate: string) {
     const cost = new Prisma.Decimal(asset.amount);
@@ -409,12 +414,25 @@ export class AccountingService {
       if (!asset) throw new NotFoundException('Fixed asset not found');
       const normalized = this.validateDepreciationSettings(settings as unknown as Record<string, unknown>, Number(asset.amount));
       const historyCount = await tx.assetDepreciationEntry.count({ where: { organizationId: org, assetId: id } });
-      if (historyCount) throw new BadRequestException('Depreciation settings cannot change after journal entries have been generated');
-      const data = { ...asObject(asset.data), depreciation: { ...normalized } };
+      let depreciation = normalized;
+      if (historyCount) {
+        const existing = this.depreciationSettings(asset);
+        if (!existing) throw new BadRequestException('Depreciation settings cannot change after journal entries have been generated');
+        const scheduleChanged =
+          normalized.residualValue !== existing.residualValue ||
+          normalized.usefulLifeYears !== existing.usefulLifeYears ||
+          normalized.method !== existing.method ||
+          normalized.frequency !== existing.frequency ||
+          normalized.reducingBalanceRate !== existing.reducingBalanceRate;
+        if (scheduleChanged)
+          throw new BadRequestException('Depreciation schedule settings cannot change after journal entries have been generated');
+        depreciation = { ...existing, autoPost: normalized.autoPost };
+      }
+      const data = { ...asObject(asset.data), depreciation };
       return tx.financeRecord.update({ where: { id }, data: { data: data as Prisma.InputJsonObject } });
     });
   }
-  async runAssetDepreciation(org: string, id: string, throughDate?: string) {
+  async runAssetDepreciation(org: string, id: string, throughDate?: string, automatic = false) {
     const today = await this.businessToday(org);
     const cutoff = throughDate ?? today;
     if (cutoff > today) throw new BadRequestException('Depreciation cannot be generated for a future date');
@@ -425,6 +443,8 @@ export class AccountingService {
       if (asset.status !== 'ACTIVE') throw new BadRequestException('Activate the fixed asset before generating depreciation');
       const settings = this.depreciationSettings(asset);
       if (!settings) throw new BadRequestException('Complete the asset depreciation settings before generating depreciation');
+      if (automatic && !settings.autoPost)
+        throw new BadRequestException('Automatic depreciation posting is disabled for this asset');
       const history = await tx.assetDepreciationEntry.findMany({ where: { organizationId: org, assetId: id }, orderBy: [{ periodEnd: 'asc' }, { createdAt: 'asc' }] });
       const schedule = this.schedule(asset, settings, history, cutoff);
       const next = schedule.find((period) => period.status === 'DUE' || period.status === 'REVERSED');
@@ -487,6 +507,33 @@ export class AccountingService {
       });
     });
     return this.assetDepreciation(org, id);
+  }
+  async runScheduledAssetDepreciation() {
+    const assets = await this.db.financeRecord.findMany({
+      where: { kind: 'ASSET', status: 'ACTIVE' },
+      select: { id: true, organizationId: true, data: true },
+    });
+    let postedPeriods = 0;
+    for (const asset of assets) {
+      if (!this.depreciationSettings(asset)?.autoPost) continue;
+      try {
+        let summary = await this.assetDepreciation(asset.organizationId, asset.id);
+        let periodsProcessed = 0;
+        while (summary.nextDue?.status === 'DUE') {
+          if (periodsProcessed >= 1200)
+            throw new Error('Automatic depreciation exceeded the maximum supported catch-up periods');
+          summary = await this.runAssetDepreciation(asset.organizationId, asset.id, summary.throughDate, true);
+          periodsProcessed += 1;
+          postedPeriods += 1;
+        }
+      } catch (error) {
+        this.logger.error(
+          `Automatic depreciation failed for asset ${asset.id} in organization ${asset.organizationId}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
+    }
+    return postedPeriods;
   }
   createRecord(org: string, d: FinanceRecordDto) {
     d.reference = d.reference.trim();

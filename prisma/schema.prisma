@@ -560,6 +560,7 @@ model TaxRate {
   products       Product[]         @relation("ProductTaxRate")
   invoiceItems   InvoiceItem[]     @relation("InvoiceItemTaxRate")
   posItems       PosSaleItem[]     @relation("PosItemTaxRate")
+  expenses       Expense[]         @relation("ExpenseTaxRate")
   revisions      TaxRateRevision[]
 
   @@unique([organizationId, name])
@@ -1407,6 +1408,10 @@ model Expense {
   category       String
   amount         Decimal       @db.Decimal(19, 4)
   taxAmount      Decimal       @default(0) @db.Decimal(19, 4)
+  taxRateId      String?       @db.Uuid
+  taxRateVersion Int?
+  taxRate        Decimal       @default(0) @db.Decimal(7, 4)
+  taxName        String        @default("No tax") @db.VarChar(100)
   currency       String        @default("NGN") @db.Char(3)
   status         ExpenseStatus @default(PENDING)
   notes          String?
@@ -1417,11 +1422,13 @@ model Expense {
   organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   supplier       Supplier?     @relation(fields: [supplierId], references: [id], onDelete: Restrict)
   project        Project?      @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  taxRateSetting TaxRate?      @relation("ExpenseTaxRate", fields: [taxRateId], references: [id], onDelete: SetNull)
 
   @@unique([organizationId, reference])
   @@index([organizationId, status, expenseDate])
   @@index([organizationId, branchId])
   @@index([organizationId, projectId, status])
+  @@index([taxRateId])
 }
 
 model LedgerAccount {

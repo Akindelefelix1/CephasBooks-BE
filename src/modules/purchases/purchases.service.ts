@@ -14,6 +14,7 @@ import {
   reverseAutomaticJournal,
 } from '../../common/automatic-accounting.ts';
 import { WorkflowService } from '../workflow/workflow.service.ts';
+import { matchesTaxJurisdiction, taxRateVersionAt } from '../operations/tax-rate.utils.ts';
 import { addPaymentTermDays, parsePaymentTermDays, paymentTermLabel } from '../../common/payment-terms.ts';
 import {
   BillDto,
@@ -25,22 +26,103 @@ import {
   SupplierDto,
   SupplierPaymentDto,
 } from './dto/purchases.dto.ts';
+
+type PurchaseLineSnapshot = PurchaseLineDto & {
+  taxName: string;
+  taxAmount: number;
+  lineTotal: number;
+};
+
+type ApplicableTaxRate = {
+  id: string;
+  version: number;
+  name: string;
+  rate: Prisma.Decimal;
+};
+
 @Injectable()
 export class PurchasesService {
   constructor(
     private readonly db: PrismaService,
     private readonly workflows?: WorkflowService,
   ) {}
-  private totals(items: PurchaseLineDto[]) {
+  private totals(items: PurchaseLineSnapshot[]) {
     const subtotal = items.reduce(
-      (s, x) => s.add(new Prisma.Decimal(x.quantity).mul(x.unitPrice)),
+      (s, x) =>
+        s.add(
+          new Prisma.Decimal(x.quantity)
+            .mul(x.unitPrice)
+            .toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP),
+        ),
       new Prisma.Decimal(0),
     );
-    const total = items.reduce((s, x) => {
-      const b = new Prisma.Decimal(x.quantity).mul(x.unitPrice);
-      return s.add(b.add(b.mul(x.taxRate ?? 0).div(100)));
-    }, new Prisma.Decimal(0));
-    return { subtotal, taxTotal: total.sub(subtotal), total };
+    const taxTotal = items.reduce((sum, item) => sum.add(item.taxAmount), new Prisma.Decimal(0));
+    const total = subtotal.add(taxTotal);
+    return { subtotal, taxTotal, total };
+  }
+  private async applicableTaxRates(org: string, ids: string[], asOf: string) {
+    if (!ids.length) return new Map<string, ApplicableTaxRate>();
+    const [organization, rates] = await Promise.all([
+      this.db.organization.findUniqueOrThrow({
+        where: { id: org },
+        select: { countryCode: true, taxJurisdiction: true },
+      }),
+      this.db.taxRate.findMany({
+        where: { organizationId: org, id: { in: ids } },
+        include: { revisions: true },
+      }),
+    ]);
+    const byId = new Map(rates.map((rate) => [rate.id, rate]));
+    const snapshots = new Map<string, ApplicableTaxRate>();
+    for (const id of ids) {
+      const rate = byId.get(id);
+      if (!rate)
+        throw new BadRequestException('Selected tax rate does not belong to this organization');
+      const version = taxRateVersionAt(rate, rate.revisions, asOf);
+      if (!version || !version.isActive)
+        throw new BadRequestException('Selected tax rate is not active on the transaction date');
+      if (!matchesTaxJurisdiction(version, organization.countryCode, organization.taxJurisdiction))
+        throw new BadRequestException(
+          'Selected tax rate does not apply to the company country or tax jurisdiction',
+        );
+      snapshots.set(id, {
+        id: rate.id,
+        version: version.version,
+        name: version.name,
+        rate: new Prisma.Decimal(version.rate),
+      });
+    }
+    return snapshots;
+  }
+  private async taxSnapshots(org: string, items: PurchaseLineDto[], asOf: string) {
+    const ids = [...new Set(items.flatMap((item) => (item.taxRateId ? [item.taxRateId] : [])))];
+    const rates = await this.applicableTaxRates(org, ids, asOf);
+    return items.map((item): PurchaseLineSnapshot => {
+      if (!item.taxRateId && item.taxRateVersion !== undefined)
+        throw new BadRequestException('A tax rate version requires a selected tax rate');
+      const snapshot = item.taxRateId ? rates.get(item.taxRateId) : undefined;
+      if (item.taxRateId && !snapshot)
+        throw new BadRequestException('Selected tax rate is unavailable');
+      if (snapshot && item.taxRateVersion !== undefined && snapshot.version !== item.taxRateVersion)
+        throw new BadRequestException(
+          'Selected tax rate version is not effective on the transaction date',
+        );
+      const taxRate = snapshot?.rate ?? new Prisma.Decimal(item.taxRate ?? 0);
+      const base = new Prisma.Decimal(item.quantity)
+        .mul(item.unitPrice)
+        .toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP);
+      const taxAmount = base.mul(taxRate).div(100).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP);
+      return {
+        ...item,
+        taxRateId: snapshot?.id,
+        taxRateVersion: snapshot?.version,
+        taxRate: taxRate.toNumber(),
+        taxName:
+          snapshot?.name ?? item.taxName?.trim() ?? (taxRate.gt(0) ? 'Custom tax' : 'No tax'),
+        taxAmount: taxAmount.toNumber(),
+        lineTotal: base.add(taxAmount).toNumber(),
+      };
+    });
   }
   private async currency(org: string, requested?: string) {
     if (requested) return requested.toUpperCase();
@@ -196,7 +278,8 @@ export class PurchasesService {
   }
   async createRequest(org: string, actorEmail: string, d: RequestDto) {
     await assertBranch(this.db, org, d.branchId);
-    const { total } = this.totals(d.items);
+    const items = await this.taxSnapshots(org, d.items, d.requiredDate);
+    const { total } = this.totals(items);
     const currency = await this.currency(org, d.currency);
     return this.db.purchaseRequest.create({
       data: {
@@ -206,7 +289,7 @@ export class PurchasesService {
         organizationId: org,
         status: 'PENDING',
         requiredDate: new Date(d.requiredDate),
-        items: d.items as unknown as Prisma.InputJsonValue,
+        items: items as unknown as Prisma.InputJsonValue,
         total,
       },
     });
@@ -510,7 +593,8 @@ export class PurchasesService {
         { email: r.approvedBy, duty: 'request approver' },
       ]);
     }
-    const t = this.totals(d.items);
+    const items = await this.taxSnapshots(org, d.items, d.orderDate);
+    const t = this.totals(items);
     const currency = await this.currency(org, d.currency);
     return this.db.$transaction(async (tx) => {
       const o = await tx.purchaseOrder.create({
@@ -520,7 +604,7 @@ export class PurchasesService {
           organizationId: org,
           orderDate: new Date(d.orderDate),
           deliveryDate: new Date(d.deliveryDate),
-          items: d.items as unknown as Prisma.InputJsonValue,
+          items: items as unknown as Prisma.InputJsonValue,
           ...t,
         },
         include: { supplier: true },
@@ -575,7 +659,8 @@ export class PurchasesService {
       });
       if (!o) throw new BadRequestException('Purchase order is unavailable');
     }
-    const t = this.totals(d.items);
+    const items = await this.taxSnapshots(org, d.items, d.issueDate);
+    const t = this.totals(items);
     const currency = await this.currency(org, d.currency);
     const bill = await this.db.$transaction(
       async (tx) => {
@@ -597,7 +682,7 @@ export class PurchasesService {
             organizationId: org,
             issueDate: new Date(d.issueDate),
             dueDate,
-            items: d.items as unknown as Prisma.InputJsonValue,
+            items: items as unknown as Prisma.InputJsonValue,
             ...t,
           },
           include: { supplier: true },
@@ -645,7 +730,11 @@ export class PurchasesService {
       issueDate: d.issueDate,
       dueDate: d.dueDate,
       currency: o.currency,
-      items: o.items as unknown as PurchaseLineDto[],
+      items: (o.items as unknown as PurchaseLineDto[]).map((item) => {
+        const billItem = { ...item };
+        delete billItem.taxRateVersion;
+        return billItem;
+      }),
       notes: o.notes ?? undefined,
     });
   }
@@ -865,7 +954,11 @@ export class PurchasesService {
             }
           : {}),
       },
-      include: { supplier: true, project: { select: { id: true, code: true, name: true } } },
+      include: {
+        supplier: true,
+        project: { select: { id: true, code: true, name: true } },
+        taxRateSetting: { select: { id: true, name: true } },
+      },
       orderBy: { expenseDate: 'desc' },
     });
   }
@@ -883,6 +976,29 @@ export class PurchasesService {
       if (currency !== baseCurrency)
         throw new BadRequestException('Project expenses must use the organization base currency for variance reporting');
     }
+    if (!d.taxRateId && d.taxRateVersion !== undefined)
+      throw new BadRequestException('A tax rate version requires a selected tax rate');
+    const taxRate = d.taxRateId
+      ? (await this.applicableTaxRates(org, [d.taxRateId], d.expenseDate)).get(d.taxRateId)
+      : undefined;
+    if (d.taxRateId && !taxRate) throw new BadRequestException('Selected tax rate is unavailable');
+    if (taxRate && d.taxRateVersion !== undefined && taxRate.version !== d.taxRateVersion)
+      throw new BadRequestException(
+        'Selected tax rate version is not effective on the expense date',
+      );
+    const amount = new Prisma.Decimal(d.amount);
+    const taxAmount = taxRate
+      ? amount
+          .mul(taxRate.rate)
+          .div(new Prisma.Decimal(100).add(taxRate.rate))
+          .toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP)
+      : new Prisma.Decimal(d.taxAmount ?? 0);
+    if (taxRate && d.taxAmount !== undefined && !taxAmount.equals(d.taxAmount))
+      throw new BadRequestException(
+        'Expense tax is calculated from the tax-inclusive amount and selected rate',
+      );
+    if (taxAmount.gt(amount))
+      throw new BadRequestException('Expense tax cannot exceed the tax-inclusive amount');
     const expense = await this.db.expense.create({
       data: {
         ...d,
@@ -890,8 +1006,12 @@ export class PurchasesService {
         currency,
         organizationId: org,
         expenseDate: new Date(d.expenseDate),
-        amount: new Prisma.Decimal(d.amount),
-        taxAmount: new Prisma.Decimal(d.taxAmount),
+        amount,
+        taxAmount,
+        taxRateId: taxRate?.id ?? null,
+        taxRateVersion: taxRate?.version ?? null,
+        taxRate: taxRate?.rate ?? new Prisma.Decimal(0),
+        taxName: taxRate?.name ?? (taxAmount.gt(0) ? 'Custom tax' : 'No tax'),
       },
     });
     await this.workflows?.executeEvent(org, 'EXPENSE_CREATED', {

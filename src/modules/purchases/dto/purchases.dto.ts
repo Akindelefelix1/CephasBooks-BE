@@ -27,7 +27,10 @@ export class PurchaseLineDto {
   @IsString() @MaxLength(500) description!: string;
   @Type(() => Number) @IsNumber() @Min(0.0001) quantity!: number;
   @Type(() => Number) @IsNumber() @Min(0) unitPrice!: number;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) taxRate = 0;
+  @IsOptional() @IsUUID() taxRateId?: string;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) taxRateVersion?: number;
+  @IsOptional() @IsString() @MaxLength(100) taxName?: string;
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 4 }) @Min(0) @Max(100) taxRate = 0;
 }
 export class SupplierDto {
   @IsOptional() @IsUUID() branchId?: string;
@@ -105,7 +108,9 @@ export class ExpenseDto {
   @IsString() merchant!: string;
   @IsString() category!: string;
   @Type(() => Number) @IsNumber() @Min(0.01) amount!: number;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) taxAmount = 0;
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 4 }) @Min(0) taxAmount?: number;
+  @IsOptional() @IsUUID() taxRateId?: string;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) taxRateVersion?: number;
   @IsOptional() @IsISO4217CurrencyCode() currency?: string;
   @IsOptional() @IsString() notes?: string;
 }

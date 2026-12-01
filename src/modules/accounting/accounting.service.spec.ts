@@ -96,4 +96,118 @@ describe('AccountingService', () => {
     ]);
     expect(journalFindMany).toHaveBeenCalledTimes(1);
   });
+
+  it('catches up opted-in depreciation periods but leaves reversed periods for review', async () => {
+    const findMany = jest.fn().mockResolvedValue([
+      {
+        id: 'asset-auto',
+        organizationId: 'org-a',
+        data: {
+          depreciation: {
+            residualValue: 0,
+            usefulLifeYears: 5,
+            method: 'STRAIGHT_LINE',
+            frequency: 'MONTHLY',
+            autoPost: true,
+          },
+        },
+      },
+      {
+        id: 'asset-manual',
+        organizationId: 'org-a',
+        data: {
+          depreciation: {
+            residualValue: 0,
+            usefulLifeYears: 5,
+            method: 'STRAIGHT_LINE',
+            frequency: 'MONTHLY',
+            autoPost: false,
+          },
+        },
+      },
+      {
+        id: 'asset-legacy',
+        organizationId: 'org-a',
+        data: {
+          depreciation: {
+            residualValue: 0,
+            usefulLifeYears: 5,
+            method: 'STRAIGHT_LINE',
+            frequency: 'MONTHLY',
+          },
+        },
+      },
+    ]);
+    const service = new AccountingService({
+      financeRecord: { findMany },
+    } as never);
+    const assetDepreciation = jest.spyOn(service, 'assetDepreciation').mockResolvedValue({
+      nextDue: { status: 'DUE' },
+    } as never);
+    let runs = 0;
+    const runAssetDepreciation = jest.spyOn(service, 'runAssetDepreciation').mockImplementation(() => {
+      runs += 1;
+      return Promise.resolve({ nextDue: { status: runs === 1 ? 'DUE' : 'REVERSED' } } as never);
+    });
+
+    await expect(service.runScheduledAssetDepreciation()).resolves.toBe(2);
+
+    expect(assetDepreciation).toHaveBeenCalledTimes(1);
+    expect(assetDepreciation).toHaveBeenCalledWith('org-a', 'asset-auto');
+    expect(runAssetDepreciation).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows disabling automatic posting without changing a schedule that already has journal history', async () => {
+    let updatedRecord: unknown;
+    const update = jest.fn((input: unknown) => {
+      updatedRecord = input;
+      return Promise.resolve({ id: 'asset' });
+    });
+    const tx = {
+      $queryRaw: jest.fn(),
+      financeRecord: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'asset',
+          amount: 100,
+          data: {
+            depreciation: {
+              residualValue: 10,
+              usefulLifeYears: 5,
+              method: 'STRAIGHT_LINE',
+              frequency: 'MONTHLY',
+              autoPost: true,
+            },
+          },
+        }),
+        update,
+      },
+      assetDepreciationEntry: { count: jest.fn().mockResolvedValue(1) },
+    };
+    const transaction = jest.fn((callback: (value: typeof tx) => Promise<unknown>) => callback(tx));
+    const service = new AccountingService({ $transaction: transaction } as never);
+
+    await service.updateAssetDepreciationSettings('org-a', 'asset', {
+      residualValue: 10,
+      usefulLifeYears: 5,
+      method: 'STRAIGHT_LINE',
+      frequency: 'MONTHLY',
+      autoPost: false,
+    });
+
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(updatedRecord).toEqual({
+      where: { id: 'asset' },
+      data: {
+        data: {
+          depreciation: {
+            residualValue: 10,
+            usefulLifeYears: 5,
+            method: 'STRAIGHT_LINE',
+            frequency: 'MONTHLY',
+            autoPost: false,
+          },
+        },
+      },
+    });
+  });
 });

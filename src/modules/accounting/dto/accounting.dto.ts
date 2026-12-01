@@ -2,6 +2,7 @@ import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsDateString,
   IsEnum,
   IsIn,
@@ -60,6 +61,7 @@ export class AssetDepreciationSettingsDto {
   @IsIn(['STRAIGHT_LINE', 'REDUCING_BALANCE']) method!: 'STRAIGHT_LINE' | 'REDUCING_BALANCE';
   @IsIn(['MONTHLY', 'QUARTERLY', 'ANNUALLY']) frequency!: 'MONTHLY' | 'QUARTERLY' | 'ANNUALLY';
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0.01) @Max(100) reducingBalanceRate?: number;
+  @IsOptional() @IsBoolean() autoPost?: boolean;
 }
 
 export class RunAssetDepreciationDto {

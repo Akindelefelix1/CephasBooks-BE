@@ -29,6 +29,185 @@ describe('PurchasesService', () => {
     expect(data.requestedBy).toBe('ada@example.com');
   });
 
+  it('snapshots the tax-rate version effective on a purchase request date', async () => {
+    const create = jest.fn().mockImplementation((request) => Promise.resolve(request));
+    const rate = {
+      id: 'tax-rate-1',
+      version: 2,
+      countryCode: 'GH',
+      jurisdiction: null,
+      name: 'VAT',
+      rate: new Prisma.Decimal(20),
+      isActive: true,
+      isDefault: true,
+      effectiveFrom: new Date('2026-10-01T00:00:00.000Z'),
+      effectiveTo: new Date('9999-12-31T00:00:00.000Z'),
+      revisions: [
+        {
+          version: 1,
+          countryCode: 'GH',
+          jurisdiction: null,
+          name: 'VAT',
+          rate: new Prisma.Decimal(15),
+          isActive: true,
+          isDefault: true,
+          effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+          effectiveTo: new Date('2026-09-30T00:00:00.000Z'),
+        },
+      ],
+    };
+    const service = new PurchasesService({
+      purchaseRequest: { create },
+      organization: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue({
+          baseCurrency: 'GHS',
+          countryCode: 'GH',
+          taxJurisdiction: null,
+        }),
+      },
+      taxRate: { findMany: jest.fn().mockResolvedValue([rate]) },
+    } as never);
+
+    await service.createRequest('org-a', 'ada@example.com', {
+      number: 'PR-TAX-1',
+      requestedBy: 'Ada',
+      requiredDate: '2026-09-20',
+      items: [
+        {
+          name: 'Paper',
+          description: 'Paper',
+          quantity: 2,
+          unitPrice: 100,
+          taxRateId: 'tax-rate-1',
+          taxRateVersion: 1,
+        },
+      ],
+    });
+
+    const data = (
+      create.mock.calls[0]?.[0] as {
+        data: { items: Array<Record<string, unknown>>; total: Prisma.Decimal };
+      }
+    ).data;
+    expect(data.total.toString()).toBe('230');
+    expect(data.items[0]).toMatchObject({
+      taxRateId: 'tax-rate-1',
+      taxRateVersion: 1,
+      taxRate: 15,
+      taxName: 'VAT',
+      taxAmount: 30,
+      lineTotal: 230,
+    });
+  });
+
+  it('rejects a purchase request tax-rate version that is not effective on its date', async () => {
+    const service = new PurchasesService({
+      purchaseRequest: { create: jest.fn() },
+      organization: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue({
+          baseCurrency: 'GHS',
+          countryCode: 'GH',
+          taxJurisdiction: null,
+        }),
+      },
+      taxRate: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'tax-rate-1',
+            version: 2,
+            countryCode: 'GH',
+            jurisdiction: null,
+            name: 'VAT',
+            rate: new Prisma.Decimal(20),
+            isActive: true,
+            effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+            effectiveTo: new Date('9999-12-31T00:00:00.000Z'),
+            revisions: [],
+          },
+        ]),
+      },
+    } as never);
+
+    await expect(
+      service.createRequest('org-a', 'ada@example.com', {
+        number: 'PR-TAX-2',
+        requestedBy: 'Ada',
+        requiredDate: '2026-09-20',
+        items: [
+          {
+            name: 'Paper',
+            description: 'Paper',
+            quantity: 1,
+            unitPrice: 100,
+            taxRateId: 'tax-rate-1',
+            taxRateVersion: 1,
+          },
+        ],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('extracts tax from a tax-inclusive expense amount and records its rate snapshot', async () => {
+    const create = jest.fn().mockImplementation(({ data }) => Promise.resolve(data));
+    const service = new PurchasesService({
+      expense: { create },
+      organization: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue({
+          baseCurrency: 'GHS',
+          countryCode: 'GH',
+          taxJurisdiction: null,
+        }),
+      },
+      taxRate: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'tax-rate-1',
+            version: 1,
+            countryCode: 'GH',
+            jurisdiction: null,
+            name: 'VAT',
+            rate: new Prisma.Decimal(10),
+            isActive: true,
+            effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+            effectiveTo: new Date('9999-12-31T00:00:00.000Z'),
+            revisions: [],
+          },
+        ]),
+      },
+    } as never);
+
+    await service.createExpense('org-a', 'ada@example.com', {
+      reference: 'EXP-TAX-1',
+      expenseDate: '2026-09-20',
+      merchant: 'Stationery Shop',
+      category: 'Office supplies',
+      amount: 100,
+      taxRateId: 'tax-rate-1',
+      taxRateVersion: 1,
+    });
+
+    const data = (
+      create.mock.calls[0]?.[0] as {
+        data: {
+          amount: Prisma.Decimal;
+          taxAmount: Prisma.Decimal;
+          taxRate: Prisma.Decimal;
+          taxRateId: string;
+          taxRateVersion: number;
+          taxName: string;
+        };
+      }
+    ).data;
+    expect(data.amount.toString()).toBe('100');
+    expect(data.taxAmount.toString()).toBe('9.0909');
+    expect(data.taxRate.toString()).toBe('10');
+    expect(data).toMatchObject({
+      taxRateId: 'tax-rate-1',
+      taxRateVersion: 1,
+      taxName: 'VAT',
+    });
+  });
+
   it('rejects supplier payments above the outstanding bill balance', async () => {
     const tx = {
       bill: {
