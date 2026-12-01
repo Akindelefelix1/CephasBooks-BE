@@ -536,7 +536,27 @@ export class OperationsService {
         where: { id },
         data: { isActive: dto.isActive, effectiveFrom, effectiveTo: null, version: { increment: 1 } },
       });
-      await tx.auditLog.create({ data: { organizationId: org, actorId: actor.sub, action: dto.isActive ? 'ACTIVATE' : 'ARCHIVE', entityType: 'TaxRate', entityId: id, metadata: { name: rate.name, rate: rate.rate.toString(), effectiveFrom: taxDateString(effectiveFrom) } } });
+      await tx.auditLog.create({
+        data: {
+          organizationId: org,
+          actorId: actor.sub,
+          action: dto.isActive ? 'ACTIVATE' : 'ARCHIVE',
+          entityType: 'TaxRate',
+          entityId: id,
+          metadata: {
+            previous: {
+              isActive: rate.isActive,
+              effectiveFrom: taxDateString(rate.effectiveFrom),
+              version: rate.version,
+            },
+            next: {
+              isActive: updated.isActive,
+              effectiveFrom: taxDateString(updated.effectiveFrom),
+              version: updated.version,
+            },
+          },
+        },
+      });
       return updated;
     });
   }
@@ -600,7 +620,7 @@ export class OperationsService {
         throw new BadRequestException('The effective date must not precede the currently scheduled default tax rate');
       if (taxDateString(effectiveFrom) > taxDateString(current.effectiveFrom))
         await this.saveTaxRateRevision(tx, current, previousTaxDay(effectiveFrom));
-      await tx.taxRate.update({
+      const updated = await tx.taxRate.update({
         where: { id: current.id },
         data: { isDefault: false, effectiveFrom, effectiveTo: null, version: { increment: 1 } },
       });
@@ -611,7 +631,19 @@ export class OperationsService {
           action: 'UPDATE',
           entityType: 'TaxRate',
           entityId: current.id,
-          metadata: { action: 'DEFAULT_REPLACED', effectiveFrom: taxDateString(effectiveFrom) },
+          metadata: {
+            action: 'DEFAULT_REPLACED',
+            previous: {
+              isDefault: current.isDefault,
+              effectiveFrom: taxDateString(current.effectiveFrom),
+              version: current.version,
+            },
+            next: {
+              isDefault: updated.isDefault,
+              effectiveFrom: taxDateString(updated.effectiveFrom),
+              version: updated.version,
+            },
+          },
         },
       });
     }
@@ -675,7 +707,13 @@ export class OperationsService {
             action: 'CREATE',
             entityType: 'Product',
             entityId: product.id,
-            metadata: { email: actor.email, sku: product.sku, name: product.name },
+            metadata: {
+              email: actor.email,
+              sku: product.sku,
+              name: product.name,
+              taxRateId: product.taxRateId,
+              taxRate: product.taxRate.toString(),
+            },
           },
         });
       if (openingQuantity > 0 && stockWarehouseId) {
@@ -831,7 +869,17 @@ export class OperationsService {
             action: 'UPDATE',
             entityType: 'Product',
             entityId: id,
-            metadata: { email: actor.email },
+            metadata: {
+              email: actor.email,
+              previousTax: {
+                taxRateId: current.taxRateId,
+                taxRate: current.taxRate.toString(),
+              },
+              nextTax: {
+                taxRateId: updated.taxRateId,
+                taxRate: updated.taxRate.toString(),
+              },
+            },
           },
         });
       return updated;

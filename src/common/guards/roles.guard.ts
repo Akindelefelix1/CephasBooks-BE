@@ -33,6 +33,12 @@ export class RolesGuard implements CanActivate {
       user.permissions?.includes('sales.view')
     )
       return true;
+    if (
+      request.method === 'GET' &&
+      /\/operations\/(tax-rates|tax-configuration)(?:\/|\?|$)/.test(request.url) &&
+      (user.permissions?.includes('sales.view') || user.permissions?.includes('tax.manage'))
+    )
+      return true;
     // Purchase entry needs the account selector, but not transaction or balance
     // management. Keep this dependency read-only and limited to account lists.
     if (
@@ -87,6 +93,8 @@ export class RolesGuard implements CanActivate {
     if (/\/banking\/transactions/.test(url)) return `banking.transactions.${action}`;
     if (/\/banking(?:\/|\?|$)/.test(url)) return `banking.accounts.${action}`;
     if (/\/(sales|invoices|customers|pos)(?:\/|\?|$)/.test(url)) return `sales.${action}`;
+    if (/\/operations\/(tax-rates|tax-configuration)(?:\/|\?|$)/.test(url))
+      return method === 'GET' ? 'inventory.view' : 'tax.manage';
     if (/\/purchases(?:\/|\?|$)/.test(url)) return `purchases.${action}`;
     if (/\/accounting(?:\/|\?|$)/.test(url)) return `accounting.${action}`;
     if (/\/operations(?:\/|\?|$)/.test(url)) return `inventory.${action}`;

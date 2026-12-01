@@ -74,6 +74,31 @@ describe('RolesGuard custom permissions', () => {
     ).toBe(false);
   });
 
+  it('allows sales staff to read configured tax rates but requires tax management to change them', () => {
+    const reflector = {
+      getAllAndOverride: jest
+        .fn()
+        .mockReturnValue([Role.OWNER, Role.ADMIN, Role.ACCOUNTANT]),
+    };
+    const guard = new RolesGuard(reflector as unknown as Reflector);
+
+    expect(
+      guard.canActivate(
+        context(['sales.view'], 'GET', '/api/v1/operations/tax-rates?asOf=2026-01-01', Role.MEMBER),
+      ),
+    ).toBe(true);
+    expect(
+      guard.canActivate(
+        context(['inventory.manage'], 'PATCH', '/api/v1/operations/tax-rates/rate-id', Role.MEMBER),
+      ),
+    ).toBe(false);
+    expect(
+      guard.canActivate(
+        context(['tax.manage'], 'PATCH', '/api/v1/operations/tax-rates/rate-id', Role.MEMBER),
+      ),
+    ).toBe(true);
+  });
+
   it('lets a custom manage permission override its base role on mapped modules', () => {
     const reflector = {
       getAllAndOverride: jest

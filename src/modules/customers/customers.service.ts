@@ -7,7 +7,8 @@ import { assertBranch } from '../../common/branch-scope.ts';
 import {
   customerCreditExposure,
   lockCustomerCredit,
-  requireCreditLimitPermission,
+  requireCreditLimitAdjustmentPermission,
+  requireInitialCreditLimitPermission,
 } from './customer-credit.ts';
 
 @Injectable()
@@ -41,7 +42,7 @@ export class CustomersService {
     await assertBranch(this.prisma, organizationId, dto.branchId);
     const { creditLimitReason, ...customerData } = dto;
     if (new Prisma.Decimal(dto.creditLimit ?? 0).gt(0))
-      requireCreditLimitPermission(actor);
+      requireInitialCreditLimitPermission(actor);
     return this.prisma.$transaction(async (tx) => {
       const customer = await tx.customer.create({ data: { ...customerData, organizationId } });
       if (customer.creditLimit.gt(0))
@@ -130,7 +131,7 @@ export class CustomersService {
       if (!current) throw new NotFoundException('Customer not found');
       const limitChanged = creditLimit !== undefined &&
         !new Prisma.Decimal(creditLimit).equals(current.creditLimit);
-      if (limitChanged) requireCreditLimitPermission(actor);
+      if (limitChanged) requireCreditLimitAdjustmentPermission(actor);
       if (limitChanged && !creditLimitReason?.trim())
         throw new BadRequestException('A reason is required when adjusting the customer credit limit');
       const updated = await tx.customer.update({
