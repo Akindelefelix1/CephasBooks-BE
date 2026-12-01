@@ -15,6 +15,7 @@ describe('InsightsService', () => {
           .mockResolvedValue([
             {
               total: decimal(100),
+              taxTotal: decimal(7.5),
               paidAmount: decimal(40),
               creditedAmount: decimal(10),
               status: 'SENT',
@@ -23,24 +24,42 @@ describe('InsightsService', () => {
           ]),
       },
       posSale: {
-        aggregate: jest.fn().mockResolvedValue({ _sum: { total: decimal(10) } }),
+        aggregate: jest
+          .fn()
+          .mockResolvedValue({ _sum: { total: decimal(10), taxTotal: decimal(2.5) } }),
       },
       posReturn: {
-        aggregate: jest.fn().mockResolvedValue({ _sum: { amount: decimal(2) } }),
+        findMany: jest.fn().mockResolvedValue([
+          {
+            amount: decimal(2),
+            productId: 'p1',
+            sale: { items: [{ productId: 'p1', taxRate: decimal(7.5) }] },
+          },
+        ]),
       },
       expense: {
         groupBy: jest.fn().mockResolvedValue([]),
         findMany: jest
           .fn()
           .mockResolvedValue([
-            { amount: decimal(20), category: 'Travel', expenseDate: new Date('2026-09-02') },
+            {
+              amount: decimal(20),
+              taxAmount: decimal(2),
+              category: 'Travel',
+              expenseDate: new Date('2026-09-02'),
+            },
           ]),
       },
       bill: {
         findMany: jest
           .fn()
           .mockResolvedValue([
-            { total: decimal(30), paidAmount: decimal(5), issueDate: new Date('2026-09-03') },
+            {
+              total: decimal(30),
+              taxTotal: decimal(3),
+              paidAmount: decimal(5),
+              issueDate: new Date('2026-09-03'),
+            },
           ]),
       },
       paymentReceived: {
@@ -78,9 +97,9 @@ describe('InsightsService', () => {
       },
     };
     const result = await new InsightsService(db as never).reports('org-a', {});
-    expect(String(result.metrics.revenue)).toBe('98');
-    expect(String(result.metrics.expenses)).toBe('50');
-    expect(String(result.metrics.profit)).toBe('48');
+    expect(Number(result.metrics.revenue)).toBeCloseTo(88.8895348837, 8);
+    expect(String(result.metrics.expenses)).toBe('45');
+    expect(Number(result.metrics.profit)).toBeCloseTo(43.8895348837, 8);
     expect(String(result.metrics.receivables)).toBe('50');
     expect(String(result.metrics.inventoryValue)).toBe('12');
     expect(db.invoice.findMany).toHaveBeenCalledWith(
@@ -199,11 +218,13 @@ describe('InsightsService', () => {
     const posReturnFindMany = jest.fn().mockResolvedValue([
       {
         amount: decimal(20),
+        productId: 'p1',
         createdAt: new Date('2026-09-30T16:00:00.000Z'),
         sale: {
           receiptNumber: 'POS-001',
           currency: 'NGN',
           customer: { displayName: 'Acme' },
+          items: [{ productId: 'p1', taxRate: decimal(7.5) }],
         },
       },
     ]);
@@ -223,8 +244,14 @@ describe('InsightsService', () => {
     });
 
     expect(report.rows).toEqual([
-      expect.objectContaining({ type: 'POS sale', income: '100', tax: '7.5' }),
-      expect.objectContaining({ type: 'POS return', income: '-20' }),
+      expect.objectContaining({ type: 'POS sale', income: '92.5', tax: '7.5' }),
+      expect.objectContaining({
+        type: 'POS return',
+        income: decimal(20)
+          .div(decimal(1).add(decimal(7.5).div(100)))
+          .neg()
+          .toString(),
+      }),
     ]);
     expect(posSaleFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -238,6 +265,90 @@ describe('InsightsService', () => {
         },
       }),
     );
+  });
+
+  it('reports net income and expenses while showing tax separately', async () => {
+    const service = new InsightsService({
+      organization: { findUniqueOrThrow: jest.fn().mockResolvedValue({ baseCurrency: 'NGN' }) },
+      invoice: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            number: 'INV-001',
+            issueDate: new Date('2026-09-01'),
+            currency: 'NGN',
+            total: decimal(100),
+            taxTotal: decimal(10),
+            creditedAmount: decimal(20),
+            customer: { displayName: 'Acme' },
+          },
+        ]),
+      },
+      expense: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            reference: 'EXP-001',
+            expenseDate: new Date('2026-09-02'),
+            merchant: 'Taxi',
+            category: 'Travel',
+            amount: decimal(55),
+            taxAmount: decimal(5),
+            currency: 'NGN',
+          },
+        ]),
+      },
+      bill: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            number: 'BILL-001',
+            issueDate: new Date('2026-09-03'),
+            currency: 'NGN',
+            total: decimal(110),
+            taxTotal: decimal(10),
+            supplier: { displayName: 'Supplier' },
+          },
+        ]),
+      },
+      posSale: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            receiptNumber: 'POS-001',
+            createdAt: new Date('2026-09-04'),
+            currency: 'NGN',
+            total: decimal(110),
+            taxTotal: decimal(10),
+            customer: { displayName: 'Acme' },
+          },
+        ]),
+      },
+      posReturn: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            amount: decimal(11),
+            productId: 'p1',
+            createdAt: new Date('2026-09-05'),
+            sale: {
+              receiptNumber: 'POS-001',
+              currency: 'NGN',
+              customer: { displayName: 'Acme' },
+              items: [{ productId: 'p1', taxRate: decimal(10) }],
+            },
+          },
+        ]),
+      },
+    } as never);
+
+    const report = await service.reportData('org-a', {
+      type: 'PROFIT_LOSS',
+      from: '2026-09-01',
+      to: '2026-09-30',
+    });
+    const rowsByType = new Map(report.rows.map((row) => [String(row.type), row]));
+
+    expect(rowsByType.get('Revenue')).toMatchObject({ income: '72', tax: '8' });
+    expect(rowsByType.get('Expense')).toMatchObject({ expense: '50', tax: '5' });
+    expect(rowsByType.get('Supplier bill')).toMatchObject({ expense: '100', tax: '10' });
+    expect(rowsByType.get('POS sale')).toMatchObject({ income: '100', tax: '10' });
+    expect(rowsByType.get('POS return')).toMatchObject({ income: '-10', tax: '-1' });
   });
 
   it('rejects invalid and reversed saved-report date ranges', () => {

@@ -22,6 +22,11 @@ export class RolesGuard implements CanActivate {
     if (!user.customRoleId && !managerRole) return !roles?.length || roles.includes(role);
     if (/\/workflow\/approval-policies(?:\/|\?|$)/.test(request.url))
       return !user.customRoleId && (role === Role.OWNER || role === Role.ADMIN);
+    if (
+      request.method === 'DELETE' &&
+      /\/insights\/(?:saved-reports|workbooks)\/[^/?]+(?:\?|$)/.test(request.url)
+    )
+      return !user.customRoleId && (role === Role.OWNER || role === Role.ADMIN);
     if (roles?.length === 1 && roles[0] === Role.OWNER)
       return role === Role.OWNER && !user.customRoleId;
     if (!user.customRoleId && roles?.includes(role)) return true;
@@ -57,6 +62,12 @@ export class RolesGuard implements CanActivate {
     const required = this.permissionFor(request.method, request.url);
     if (required) {
       if (user.permissions?.includes(required)) return true;
+      if (
+        required === 'reports.view' &&
+        (user.permissions?.includes('reports.export') ||
+          user.permissions?.includes('reports.manage'))
+      )
+        return true;
       if (
         required.startsWith('banking.') &&
         required.endsWith('.view') &&
@@ -100,8 +111,13 @@ export class RolesGuard implements CanActivate {
     if (/\/operations(?:\/|\?|$)/.test(url)) return `inventory.${action}`;
     if (/\/commerce\/orders(?:\/|\?|$)/.test(url)) return `sales.${action}`;
     if (/\/commerce(?:\/|\?|$)/.test(url)) return `inventory.${action}`;
+    if (/\/insights\/ai\/query(?:\/|\?|$)/.test(url)) return 'reports.view';
+    if (/\/insights\/ai\/history(?:\/|\?|$)/.test(url))
+      return method === 'DELETE' ? 'reports.manage' : 'reports.view';
+    if (/\/insights\/(?:saved-reports|workbooks)(?:\/|\?|$)/.test(url))
+      return method === 'GET' ? 'reports.view' : 'reports.manage';
     if (/\/insights(?:\/|\?|$)/.test(url))
-      return method === 'GET' ? 'reports.view' : 'reports.export';
+      return method === 'GET' ? 'reports.view' : 'reports.manage';
     if (/\/workflow\/approvals(?:\/|\?|$)/.test(url)) return 'approvals.review';
     if (/\/organizations\/current\/(users|roles)(?:\/|\?|$)/.test(url)) return `users.${action}`;
     if (/\/organizations\/current\/audit-logs(?:\/|\?|$)/.test(url)) return 'users.view';

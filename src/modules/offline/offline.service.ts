@@ -49,7 +49,11 @@ export class OfflineService {
     const permissions = user.customRoleId || MANAGER_ROLES.has(user.role as Role)
       ? user.permissions ?? []
       : SYSTEM_ROLE_PERMISSIONS[user.role as Role] ?? [];
-    const can = (permission: string) => permissions.includes('*') || permissions.includes(permission);
+    const can = (permission: string) =>
+      permissions.includes('*') ||
+      permissions.includes(permission) ||
+      (permission === 'reports.view' &&
+        (permissions.includes('reports.export') || permissions.includes('reports.manage')));
     const isPrivilegedSystemRole = isSystemOwnerOrAdmin(user);
     const canReadDirectory = user.customRoleId
       ? can('users.view')

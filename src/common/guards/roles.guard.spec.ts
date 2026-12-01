@@ -277,4 +277,105 @@ describe('RolesGuard custom permissions', () => {
 
     expect(new RolesGuard(reflector as unknown as Reflector).canActivate(context)).toBe(false);
   });
+
+  it('separates report export from report management and lets viewers query AI', () => {
+    const reportMutationRoles = {
+      getAllAndOverride: jest
+        .fn()
+        .mockReturnValue([Role.OWNER, Role.ADMIN, Role.ACCOUNTANT]),
+    };
+    const mutationGuard = new RolesGuard(reportMutationRoles as unknown as Reflector);
+
+    expect(
+      mutationGuard.canActivate(
+        context(['reports.export'], 'POST', '/api/v1/insights/saved-reports'),
+      ),
+    ).toBe(false);
+    expect(
+      mutationGuard.canActivate(
+        context(['reports.manage'], 'POST', '/api/v1/insights/saved-reports'),
+      ),
+    ).toBe(true);
+
+    const queryGuard = new RolesGuard(
+      { getAllAndOverride: jest.fn().mockReturnValue(undefined) } as unknown as Reflector,
+    );
+    expect(
+      queryGuard.canActivate(
+        context(['reports.view'], 'POST', '/api/v1/insights/ai/query'),
+      ),
+    ).toBe(true);
+  });
+
+  it('restricts saved-report and workbook deletion to system owners and admins', () => {
+    const reflector = {
+      getAllAndOverride: jest
+        .fn()
+        .mockReturnValue([Role.OWNER, Role.ADMIN]),
+    };
+    const guard = new RolesGuard(reflector as unknown as Reflector);
+
+    expect(
+      guard.canActivate(
+        context(
+          ['reports.manage'],
+          'DELETE',
+          '/api/v1/insights/saved-reports/report-id',
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      guard.canActivate(
+        context(
+          ['reports.manage'],
+          'DELETE',
+          '/api/v1/insights/workbooks/workbook-id',
+        ),
+      ),
+    ).toBe(false);
+    const managerContext = {
+      getHandler: () => undefined,
+      getClass: () => undefined,
+      switchToHttp: () => ({
+        getRequest: () => ({
+          method: 'DELETE',
+          url: '/api/v1/insights/saved-reports/report-id',
+          user: { role: Role.FINANCE_MANAGER, permissions: ['reports.manage'] },
+        }),
+      }),
+    } as unknown as ExecutionContext;
+    expect(guard.canActivate(managerContext)).toBe(false);
+  });
+
+  it('does not treat a manager role’s report-export permission as report management', () => {
+    const reflector = {
+      getAllAndOverride: jest
+        .fn()
+        .mockReturnValue([Role.OWNER, Role.ADMIN, Role.ACCOUNTANT]),
+    };
+    const guard = new RolesGuard(reflector as unknown as Reflector);
+    const managerContext = (role: Role, permissions: string[]) =>
+      ({
+        getHandler: () => undefined,
+        getClass: () => undefined,
+        switchToHttp: () => ({
+          getRequest: () => ({
+            method: 'POST',
+            url: '/api/v1/insights/saved-reports',
+            user: { role, permissions },
+          }),
+        }),
+      }) as unknown as ExecutionContext;
+
+    expect(
+      guard.canActivate(
+        managerContext(Role.SALES_MANAGER, ['reports.view', 'reports.export']),
+      ),
+    ).toBe(false);
+    expect(
+      guard.canActivate(
+        managerContext(Role.FINANCE_MANAGER, ['reports.view', 'reports.manage']),
+      ),
+    ).toBe(true);
+  });
 });

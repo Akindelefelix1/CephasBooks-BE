@@ -36,6 +36,7 @@ export class InsightsService {
         },
         select: {
           total: true,
+          taxTotal: true,
           paidAmount: true,
           creditedAmount: true,
           status: true,
@@ -48,11 +49,15 @@ export class InsightsService {
           status: 'COMPLETED',
           ...(timestamps ? { createdAt: timestamps } : {}),
         },
-        _sum: { total: true },
+        _sum: { total: true, taxTotal: true },
       }),
-      this.db.posReturn.aggregate({
+      this.db.posReturn.findMany({
         where: { organizationId: org, ...(timestamps ? { createdAt: timestamps } : {}) },
-        _sum: { amount: true },
+        select: {
+          amount: true,
+          productId: true,
+          sale: { select: { items: { select: { productId: true, taxRate: true } } } },
+        },
       }),
       this.db.expense.findMany({
         where: {
@@ -60,7 +65,7 @@ export class InsightsService {
           status: 'APPROVED',
           ...(dates ? { expenseDate: dates } : {}),
         },
-        select: { amount: true, category: true, expenseDate: true },
+        select: { amount: true, taxAmount: true, category: true, expenseDate: true },
       }),
       this.db.bill.findMany({
         where: {
@@ -68,7 +73,7 @@ export class InsightsService {
           status: { in: ['APPROVED', 'PARTIALLY_PAID', 'PAID', 'OVERDUE'] },
           ...(dates ? { issueDate: dates } : {}),
         },
-        select: { total: true, paidAmount: true, issueDate: true },
+        select: { total: true, taxTotal: true, paidAmount: true, issueDate: true },
       }),
       this.db.paymentReceived.findMany({
         where: { organizationId: org, ...(dates ? { paymentDate: dates } : {}) },
@@ -108,11 +113,29 @@ export class InsightsService {
       items: Array<{ amount?: Prisma.Decimal; total?: Prisma.Decimal }>,
       key: 'amount' | 'total',
     ) => items.reduce((n, x) => n.add(x[key] ?? 0), new Prisma.Decimal(0));
-    const revenue = invoices.reduce(
-      (n, x) => n.add(x.total).sub(x.creditedAmount),
+    const invoiceRevenue = invoices.reduce(
+      (n, invoice) => n.add(this.invoiceRevenue(invoice).income),
       new Prisma.Decimal(0),
-    ).add(posSales._sum.total ?? 0).sub(posReturns._sum.amount ?? 0);
-    const expenseTotal = sum(expenses, 'amount').add(sum(bills, 'total'));
+    );
+    const posReturnsTotal = posReturns.reduce(
+      (total, returned) => total.add(this.posReturnAmounts(returned).base),
+      new Prisma.Decimal(0),
+    );
+    const revenue = invoiceRevenue
+      .add(posSales._sum.total ?? 0)
+      .sub(posSales._sum.taxTotal ?? 0)
+      .sub(posReturnsTotal);
+    const expenseTotal = expenses
+      .reduce(
+        (n, expense) => n.add(new Prisma.Decimal(expense.amount).sub(expense.taxAmount ?? 0)),
+        new Prisma.Decimal(0),
+      )
+      .add(
+        bills.reduce(
+          (n, bill) => n.add(new Prisma.Decimal(bill.total).sub(bill.taxTotal ?? 0)),
+          new Prisma.Decimal(0),
+        ),
+      );
     const receivables = invoices.reduce(
       (n, x) => n.add(Prisma.Decimal.max(0, x.total.sub(x.paidAmount).sub(x.creditedAmount))),
       new Prisma.Decimal(0),
@@ -161,7 +184,9 @@ export class InsightsService {
         expenses.reduce<Record<string, Prisma.Decimal>>(
           (a, x) => ({
             ...a,
-            [x.category]: (a[x.category] ?? new Prisma.Decimal(0)).add(x.amount),
+            [x.category]: (a[x.category] ?? new Prisma.Decimal(0)).add(
+              new Prisma.Decimal(x.amount).sub(x.taxAmount ?? 0),
+            ),
           }),
           {},
         ),
@@ -185,7 +210,7 @@ export class InsightsService {
           status: { in: ['SENT', 'PARTIALLY_PAID', 'PAID', 'OVERDUE'] },
           ...(dates ? { issueDate: dates } : {}),
         },
-        select: { issueDate: true, total: true, creditedAmount: true },
+        select: { issueDate: true, total: true, taxTotal: true, creditedAmount: true },
       }),
       this.db.expense.findMany({
         where: {
@@ -193,7 +218,7 @@ export class InsightsService {
           status: 'APPROVED',
           ...(dates ? { expenseDate: dates } : {}),
         },
-        select: { expenseDate: true, amount: true },
+        select: { expenseDate: true, amount: true, taxAmount: true },
       }),
       this.db.bill.findMany({
         where: {
@@ -201,7 +226,7 @@ export class InsightsService {
           status: { in: ['APPROVED', 'PARTIALLY_PAID', 'PAID', 'OVERDUE'] },
           ...(dates ? { issueDate: dates } : {}),
         },
-        select: { issueDate: true, total: true },
+        select: { issueDate: true, total: true, taxTotal: true },
       }),
       this.db.posSale.findMany({
         where: {
@@ -209,11 +234,16 @@ export class InsightsService {
           status: 'COMPLETED',
           ...(timestamps ? { createdAt: timestamps } : {}),
         },
-        select: { createdAt: true, total: true },
+        select: { createdAt: true, total: true, taxTotal: true },
       }),
       this.db.posReturn.findMany({
         where: { organizationId: org, ...(timestamps ? { createdAt: timestamps } : {}) },
-        select: { createdAt: true, amount: true },
+        select: {
+          createdAt: true,
+          amount: true,
+          productId: true,
+          sale: { select: { items: { select: { productId: true, taxRate: true } } } },
+        },
       }),
     ]);
     const months = new Map<string, { revenue: Prisma.Decimal; expenses: Prisma.Decimal }>();
@@ -224,7 +254,7 @@ export class InsightsService {
         revenue: new Prisma.Decimal(0),
         expenses: new Prisma.Decimal(0),
       };
-      b.revenue = b.revenue.add(x.total).sub(x.creditedAmount);
+      b.revenue = b.revenue.add(this.invoiceRevenue(x).income);
       months.set(k, b);
     }
     for (const x of expenses) {
@@ -233,7 +263,7 @@ export class InsightsService {
         revenue: new Prisma.Decimal(0),
         expenses: new Prisma.Decimal(0),
       };
-      b.expenses = b.expenses.add(x.amount);
+      b.expenses = b.expenses.add(new Prisma.Decimal(x.amount).sub(x.taxAmount ?? 0));
       months.set(k, b);
     }
     for (const x of bills) {
@@ -242,7 +272,7 @@ export class InsightsService {
         revenue: new Prisma.Decimal(0),
         expenses: new Prisma.Decimal(0),
       };
-      b.expenses = b.expenses.add(x.total);
+      b.expenses = b.expenses.add(new Prisma.Decimal(x.total).sub(x.taxTotal ?? 0));
       months.set(k, b);
     }
     for (const x of posSales) {
@@ -251,7 +281,7 @@ export class InsightsService {
         revenue: new Prisma.Decimal(0),
         expenses: new Prisma.Decimal(0),
       };
-      b.revenue = b.revenue.add(x.total);
+      b.revenue = b.revenue.add(new Prisma.Decimal(x.total).sub(x.taxTotal ?? 0));
       months.set(k, b);
     }
     for (const x of posReturns) {
@@ -260,7 +290,7 @@ export class InsightsService {
         revenue: new Prisma.Decimal(0),
         expenses: new Prisma.Decimal(0),
       };
-      b.revenue = b.revenue.sub(x.amount);
+      b.revenue = b.revenue.sub(this.posReturnAmounts(x).base);
       months.set(k, b);
     }
     return {
@@ -375,11 +405,13 @@ export class InsightsService {
           select: {
             amount: true,
             createdAt: true,
+            productId: true,
             sale: {
               select: {
                 receiptNumber: true,
                 currency: true,
                 customer: { select: { displayName: true } },
+                items: { select: { productId: true, taxRate: true } },
               },
             },
           },
@@ -392,9 +424,9 @@ export class InsightsService {
           reference: invoice.number,
           description: invoice.customer.displayName,
           type: 'Revenue',
-          income: amount(invoice.total.sub(invoice.creditedAmount)),
+          income: amount(this.invoiceRevenue(invoice).income),
           expense: '0',
-          tax: amount(invoice.taxTotal),
+          tax: amount(this.invoiceRevenue(invoice).tax),
           currency: invoice.currency,
         })),
         ...expenses.map((expense) => ({
@@ -403,7 +435,7 @@ export class InsightsService {
           description: `${expense.merchant} · ${expense.category}`,
           type: 'Expense',
           income: '0',
-          expense: amount(expense.amount),
+          expense: amount(new Prisma.Decimal(expense.amount).sub(expense.taxAmount)),
           tax: amount(expense.taxAmount),
           currency: expense.currency,
         })),
@@ -413,7 +445,7 @@ export class InsightsService {
           description: bill.supplier.displayName,
           type: 'Supplier bill',
           income: '0',
-          expense: amount(bill.total),
+          expense: amount(bill.total.sub(bill.taxTotal)),
           tax: amount(bill.taxTotal),
           currency: bill.currency,
         })),
@@ -422,21 +454,24 @@ export class InsightsService {
           reference: sale.receiptNumber,
           description: sale.customer?.displayName ?? 'Point of sale',
           type: 'POS sale',
-          income: amount(sale.total),
+          income: amount(sale.total.sub(sale.taxTotal)),
           expense: '0',
           tax: amount(sale.taxTotal),
           currency: sale.currency,
         })),
-        ...posReturns.map((returned) => ({
-          date: day(returned.createdAt),
-          reference: returned.sale.receiptNumber,
-          description: returned.sale.customer?.displayName ?? 'Point of sale return',
-          type: 'POS return',
-          income: amount(returned.amount.neg()),
-          expense: '0',
-          tax: '0',
-          currency: returned.sale.currency,
-        })),
+        ...posReturns.map((returned) => {
+          const amounts = this.posReturnAmounts(returned);
+          return {
+            date: day(returned.createdAt),
+            reference: returned.sale.receiptNumber,
+            description: returned.sale.customer?.displayName ?? 'Point of sale return',
+            type: 'POS return',
+            income: amount(amounts.base.neg()),
+            expense: '0',
+            tax: amount(amounts.tax.neg()),
+            currency: returned.sale.currency,
+          };
+        }),
       ].sort((a, b) => b.date.localeCompare(a.date));
       return result(
         ['Date', 'Reference', 'Description', 'Type', 'Income', 'Expense', 'Tax', 'Currency'],
@@ -888,6 +923,33 @@ export class InsightsService {
     await this.workbook(org, id);
     await this.db.workbookConnection.delete({ where: { id } });
     return { deleted: true };
+  }
+
+  private invoiceRevenue(invoice: {
+    total: Prisma.Decimal;
+    taxTotal?: Prisma.Decimal;
+    creditedAmount: Prisma.Decimal;
+  }) {
+    const tax = new Prisma.Decimal(invoice.taxTotal ?? 0);
+    const total = new Prisma.Decimal(invoice.total);
+    const credited = new Prisma.Decimal(invoice.creditedAmount ?? 0);
+    const creditedTax = total.gt(0) ? credited.mul(tax).div(total) : new Prisma.Decimal(0);
+    return {
+      income: total.sub(tax).sub(credited.sub(creditedTax)),
+      tax: tax.sub(creditedTax),
+    };
+  }
+
+  private posReturnAmounts(returned: {
+    amount: Prisma.Decimal;
+    productId: string;
+    sale: { items: Array<{ productId: string; taxRate: Prisma.Decimal }> };
+  }) {
+    const item = returned.sale.items.find(({ productId }) => productId === returned.productId);
+    if (!item)
+      throw new BadRequestException('POS return is missing its original sale item tax details');
+    const base = returned.amount.div(new Prisma.Decimal(1).add(item.taxRate.div(100)));
+    return { base, tax: returned.amount.sub(base) };
   }
 
   private dates(q: Record<string, string>) {

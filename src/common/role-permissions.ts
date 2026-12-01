@@ -21,6 +21,7 @@ export const ALL_ROLE_PERMISSIONS = [
   'tax.manage',
   'reports.view',
   'reports.export',
+  'reports.manage',
   'approvals.review',
   'users.view',
   'users.manage',
@@ -38,6 +39,7 @@ export const SYSTEM_ROLE_PERMISSIONS: Partial<Record<Role, readonly string[]>> =
     'accounting.manage',
     'reports.view',
     'reports.export',
+    'reports.manage',
     'approvals.review',
   ],
   [Role.SALES_MANAGER]: [
