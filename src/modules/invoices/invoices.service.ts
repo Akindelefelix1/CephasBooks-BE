@@ -1,4 +1,10 @@
-import { BadRequestException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service.ts';
 import { CreateInvoiceDto } from './dto/create-invoice.dto.ts';
@@ -7,7 +13,11 @@ import { MailService } from '../mail/mail.service.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
 import { assertMakerChecker } from '../../common/approval-separation.ts';
 import { postAutomaticJournal } from '../../common/automatic-accounting.ts';
-import { customerCreditExposure, lockCustomerCredit, requireCreditOverride } from '../customers/customer-credit.ts';
+import {
+  customerCreditExposure,
+  lockCustomerCredit,
+  requireCreditOverride,
+} from '../customers/customer-credit.ts';
 import {
   addPaymentTermDays,
   calendarDaysBetween,
@@ -16,8 +26,18 @@ import {
 } from '../../common/payment-terms.ts';
 import { matchesTaxJurisdiction, taxRateVersionAt } from '../operations/tax-rate.utils.ts';
 
+export class InvoiceDeliveryException extends ServiceUnavailableException {
+  constructor() {
+    super(
+      'Invoice was saved, but email delivery failed. Verify email configuration and retry sending.',
+    );
+  }
+}
+
 @Injectable()
 export class InvoicesService {
+  private readonly logger = new Logger(InvoicesService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly workflows?: WorkflowService,
@@ -67,13 +87,23 @@ export class InvoicesService {
     if (!invoice) throw new NotFoundException('Invoice not found');
     return invoice;
   }
-  async create(organizationId: string, actor: { id: string; role: string; permissions?: string[] }, dto: CreateInvoiceDto) {
+  async create(
+    organizationId: string,
+    actor: { id: string; role: string; permissions?: string[] },
+    dto: CreateInvoiceDto,
+  ) {
     await assertBranch(this.prisma, organizationId, dto.branchId);
     const customer = await this.prisma.customer.findFirst({
       where: { id: dto.customerId, organizationId, isActive: true },
     });
     if (!customer) throw new BadRequestException('Customer does not belong to this organization');
-    if (dto.projectId && !(await this.prisma.project.findFirst({ where: { id: dto.projectId, organizationId } })))
+    const sendEmail = dto.sendEmail === true;
+    if (sendEmail && !customer.email)
+      throw new BadRequestException('This customer does not have an email address');
+    if (
+      dto.projectId &&
+      !(await this.prisma.project.findFirst({ where: { id: dto.projectId, organizationId } }))
+    )
       throw new BadRequestException('Project does not belong to this organization');
     const hasPaymentTerms = dto.paymentTerms !== undefined || dto.paymentTermsDays !== undefined;
     if (hasPaymentTerms && (dto.paymentTerms === undefined || dto.paymentTermsDays === undefined))
@@ -92,7 +122,11 @@ export class InvoicesService {
     if (presetDays !== undefined && presetDays !== paymentTermsDays)
       throw new BadRequestException('The selected payment term does not match its due period');
     const expectedDueDate = addPaymentTermDays(dto.issueDate, paymentTermsDays);
-    if (dto.dueDate && dto.dueDate.slice(0, 10) !== expectedDueDate.toISOString().slice(0, 10) && hasPaymentTerms)
+    if (
+      dto.dueDate &&
+      dto.dueDate.slice(0, 10) !== expectedDueDate.toISOString().slice(0, 10) &&
+      hasPaymentTerms
+    )
       throw new BadRequestException('Due date must match the selected payment terms');
     const dueDate = dto.dueDate && !hasPaymentTerms ? new Date(dto.dueDate) : expectedDueDate;
     const savedPaymentTerms = paymentTerms ?? paymentTermLabel(paymentTermsDays);
@@ -100,12 +134,14 @@ export class InvoicesService {
       where: { id: organizationId },
       select: { baseCurrency: true, countryCode: true, taxJurisdiction: true },
     });
-    const taxRateIds = [...new Set(dto.items.flatMap((item) => item.taxRateId ? [item.taxRateId] : []))];
+    const taxRateIds = [
+      ...new Set(dto.items.flatMap((item) => (item.taxRateId ? [item.taxRateId] : []))),
+    ];
     const configuredRates = taxRateIds.length
       ? await this.prisma.taxRate.findMany({
-        where: { organizationId, id: { in: taxRateIds } },
-        include: { revisions: true },
-      })
+          where: { organizationId, id: { in: taxRateIds } },
+          include: { revisions: true },
+        })
       : [];
     const configuredRateById = new Map(configuredRates.map((rate) => [rate.id, rate]));
     const items = dto.items.map((item) => {
@@ -117,64 +153,80 @@ export class InvoicesService {
         : undefined;
       if (configured && (!snapshot || !snapshot.isActive))
         throw new BadRequestException('Selected tax rate is not active on the invoice issue date');
-      if (snapshot && !matchesTaxJurisdiction(snapshot, organization.countryCode, organization.taxJurisdiction))
-        throw new BadRequestException('Selected tax rate does not apply to the company country or tax jurisdiction');
-      if (item.taxRateId && item.taxRateVersion !== undefined && snapshot?.version !== item.taxRateVersion)
-        throw new BadRequestException('Selected tax rate version is not effective on the invoice issue date. Refresh the tax selection and try again.');
+      if (
+        snapshot &&
+        !matchesTaxJurisdiction(snapshot, organization.countryCode, organization.taxJurisdiction)
+      )
+        throw new BadRequestException(
+          'Selected tax rate does not apply to the company country or tax jurisdiction',
+        );
+      if (
+        item.taxRateId &&
+        item.taxRateVersion !== undefined &&
+        snapshot?.version !== item.taxRateVersion
+      )
+        throw new BadRequestException(
+          'Selected tax rate version is not effective on the invoice issue date. Refresh the tax selection and try again.',
+        );
       const taxRate = snapshot?.rate ?? new Prisma.Decimal(item.taxRate ?? 0);
-      const base = new Prisma.Decimal(item.quantity).mul(item.unitPrice);
+      const base = new Prisma.Decimal(item.quantity)
+        .mul(item.unitPrice)
+        .toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP);
       const taxAmount = base.mul(taxRate).div(100).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP);
       return {
         ...item,
         taxRateId: configured?.id ?? null,
         taxRateVersion: snapshot?.version ?? item.taxRateVersion ?? null,
         taxRate,
-        taxName: snapshot?.name || item.taxName?.trim() || (taxRate.gt(0) ? 'Custom tax' : 'No tax'),
+        taxName:
+          snapshot?.name || item.taxName?.trim() || (taxRate.gt(0) ? 'Custom tax' : 'No tax'),
         taxAmount,
-        lineTotal: base.add(taxAmount),
+        lineTotal: base,
       };
     });
-    const subtotal = items.reduce(
-      (sum, item) => sum.add(new Prisma.Decimal(item.quantity).mul(item.unitPrice)),
-      new Prisma.Decimal(0),
-    );
-    const lineTotal = items.reduce((sum, item) => sum.add(item.lineTotal), new Prisma.Decimal(0));
+    const subtotal = items.reduce((sum, item) => sum.add(item.lineTotal), new Prisma.Decimal(0));
+    const taxTotal = items.reduce((sum, item) => sum.add(item.taxAmount), new Prisma.Decimal(0));
     const shippingAmount = new Prisma.Decimal(dto.shippingAmount ?? 0);
     const number = (await this.nextNumber(organizationId)).number;
     const baseCurrency = organization.baseCurrency;
     const currency = dto.currency?.toUpperCase() ?? baseCurrency;
     if (dto.projectId && currency !== baseCurrency)
-      throw new BadRequestException('Project invoices must use the organization base currency for variance reporting');
-    const sendEmail = dto.sendEmail === true;
+      throw new BadRequestException(
+        'Project invoices must use the organization base currency for variance reporting',
+      );
+    if (sendEmail && currency !== baseCurrency)
+      throw new BadRequestException(
+        `Credit sales must use the organization base currency (${baseCurrency}) so customer limits can be checked accurately.`,
+      );
     const invoice = await this.prisma.$transaction(async (tx) => {
       const created = await tx.invoice.create({
-      data: {
-        organizationId,
-        branchId: dto.branchId ?? customer.branchId,
-        customerId: dto.customerId,
-        createdById: actor.id,
-        projectId: dto.projectId,
-        number,
-        status: 'DRAFT',
-        currency,
-        issueDate: new Date(dto.issueDate),
-        dueDate,
-        paymentTerms: savedPaymentTerms,
-        paymentTermsDays,
-        notes: dto.notes,
-        shippingAddress: dto.shippingAddress,
-        shippingAmount,
-        subtotal,
-        taxTotal: lineTotal.sub(subtotal),
-        total: lineTotal.add(shippingAmount),
-        items: { create: items },
-      },
-      include: {
-        customer: true,
-        items: true,
-        organization: { select: { name: true, countryCode: true } },
-      },
-    });
+        data: {
+          organizationId,
+          branchId: dto.branchId ?? customer.branchId,
+          customerId: dto.customerId,
+          createdById: actor.id,
+          projectId: dto.projectId,
+          number,
+          status: 'DRAFT',
+          currency,
+          issueDate: new Date(dto.issueDate),
+          dueDate,
+          paymentTerms: savedPaymentTerms,
+          paymentTermsDays,
+          notes: dto.notes,
+          shippingAddress: dto.shippingAddress,
+          shippingAmount,
+          subtotal,
+          taxTotal,
+          total: subtotal.add(taxTotal).add(shippingAmount),
+          items: { create: items },
+        },
+        include: {
+          customer: true,
+          items: true,
+          organization: { select: { name: true, countryCode: true } },
+        },
+      });
       if (!['DRAFT', 'VOID'].includes(created.status))
         await postAutomaticJournal(tx, {
           organizationId,
@@ -206,25 +258,31 @@ export class InvoicesService {
         await this.send(organizationId, invoice.id, actor, dto);
         return { ...invoice, status: 'SENT', emailSent: true };
       } catch (error) {
-        if (error instanceof HttpException) throw error;
+        if (!(error instanceof InvoiceDeliveryException)) throw error;
         return {
           ...invoice,
           status: 'SENT',
           emailSent: false,
-          emailError: error instanceof Error ? error.message : 'Email delivery failed.',
+          emailError: error.message,
         };
       }
     }
     return invoice;
   }
-  async send(organizationId: string, id: string, actor: { id: string; role: string; permissions?: string[] }, approval: { creditLimitOverride?: boolean; creditLimitOverrideReason?: string } = {}) {
+  async send(
+    organizationId: string,
+    id: string,
+    actor: { id: string; role: string; permissions?: string[] },
+    approval: { creditLimitOverride?: boolean; creditLimitOverrideReason?: string } = {},
+  ) {
     let invoice = await this.prisma.invoice.findFirst({
       where: { id, organizationId },
       include: { customer: true, items: true, organization: true },
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
     if (invoice.status === 'VOID') throw new BadRequestException('A void invoice cannot be sent');
-    if (!invoice.customer.email)
+    const customerEmail = invoice.customer.email;
+    if (!customerEmail)
       throw new BadRequestException('This customer does not have an email address');
     if (invoice.status === 'DRAFT') {
       invoice = await this.prisma.$transaction(async (tx) => {
@@ -235,13 +293,21 @@ export class InvoicesService {
         });
         if (!current) throw new NotFoundException('Invoice not found');
         if (current.status !== 'DRAFT') return current;
-        const baseCurrency = (await tx.organization.findUniqueOrThrow({
-          where: { id: organizationId }, select: { baseCurrency: true },
-        })).baseCurrency;
+        const baseCurrency = (
+          await tx.organization.findUniqueOrThrow({
+            where: { id: organizationId },
+            select: { baseCurrency: true },
+          })
+        ).baseCurrency;
         if (current.currency !== baseCurrency)
-          throw new BadRequestException(`Credit sales must use the organization base currency (${baseCurrency}) so customer limits can be checked accurately.`);
+          throw new BadRequestException(
+            `Credit sales must use the organization base currency (${baseCurrency}) so customer limits can be checked accurately.`,
+          );
         const exposure = await customerCreditExposure(tx, organizationId, current.customerId);
-        const invoiceBalance = Prisma.Decimal.max(new Prisma.Decimal(0), current.total.sub(current.paidAmount).sub(current.creditedAmount));
+        const invoiceBalance = Prisma.Decimal.max(
+          new Prisma.Decimal(0),
+          current.total.sub(current.paidAmount).sub(current.creditedAmount),
+        );
         if (exposure.add(invoiceBalance).gt(current.customer.creditLimit)) {
           requireCreditOverride(
             actor,
@@ -278,7 +344,12 @@ export class InvoicesService {
           description: `Invoice ${sent.number}`,
           lines: [
             { accountCode: '1100', debit: sent.total, credit: 0, memo: 'Accounts receivable' },
-            { accountCode: '4000', debit: 0, credit: sent.total.sub(sent.taxTotal), memo: 'Sales revenue' },
+            {
+              accountCode: '4000',
+              debit: 0,
+              credit: sent.total.sub(sent.taxTotal),
+              memo: 'Sales revenue',
+            },
             { accountCode: '2100', debit: 0, credit: sent.taxTotal, memo: 'Tax payable' },
           ],
         });
@@ -300,19 +371,29 @@ export class InvoicesService {
       },
       orderBy: [{ issueDate: 'asc' }, { createdAt: 'asc' }],
     });
-    const statementRows = statementInvoices.map((entry) => {
-      const balance = Prisma.Decimal.max(
-        new Prisma.Decimal(0),
-        entry.total.sub(entry.paidAmount).sub(entry.creditedAmount),
-      );
-      const effectiveStatus = entry.id === invoice.id && entry.status === 'DRAFT' ? 'SENT' : entry.status;
-      const dueDate = entry.dueDate.toISOString().slice(0, 10);
-      const today = new Date().toISOString().slice(0, 10);
-      const statementStatus = balance.greaterThan(0) && dueDate < today ? 'OVERDUE' : effectiveStatus;
-      return `<tr><td>${escapeHtml(entry.number)}</td><td>${entry.issueDate.toLocaleDateString('en-NG')}</td><td>${entry.dueDate.toLocaleDateString('en-NG')}</td><td>${escapeHtml(statementStatus)}</td><td align="right">${money.format(Number(entry.total))}</td><td align="right">${money.format(Number(entry.paidAmount))}</td><td align="right">${money.format(Number(entry.creditedAmount))}</td><td align="right">${money.format(Number(balance))}</td></tr>`;
-    }).join('');
+    const statementRows = statementInvoices
+      .map((entry) => {
+        const balance = Prisma.Decimal.max(
+          new Prisma.Decimal(0),
+          entry.total.sub(entry.paidAmount).sub(entry.creditedAmount),
+        );
+        const effectiveStatus =
+          entry.id === invoice.id && entry.status === 'DRAFT' ? 'SENT' : entry.status;
+        const dueDate = entry.dueDate.toISOString().slice(0, 10);
+        const today = new Date().toISOString().slice(0, 10);
+        const statementStatus =
+          balance.greaterThan(0) && dueDate < today ? 'OVERDUE' : effectiveStatus;
+        return `<tr><td>${escapeHtml(entry.number)}</td><td>${entry.issueDate.toLocaleDateString('en-NG')}</td><td>${entry.dueDate.toLocaleDateString('en-NG')}</td><td>${escapeHtml(statementStatus)}</td><td align="right">${money.format(Number(entry.total))}</td><td align="right">${money.format(Number(entry.paidAmount))}</td><td align="right">${money.format(Number(entry.creditedAmount))}</td><td align="right">${money.format(Number(balance))}</td></tr>`;
+      })
+      .join('');
     const outstanding = statementInvoices.reduce(
-      (sum, entry) => sum.add(Prisma.Decimal.max(new Prisma.Decimal(0), entry.total.sub(entry.paidAmount).sub(entry.creditedAmount))),
+      (sum, entry) =>
+        sum.add(
+          Prisma.Decimal.max(
+            new Prisma.Decimal(0),
+            entry.total.sub(entry.paidAmount).sub(entry.creditedAmount),
+          ),
+        ),
       new Prisma.Decimal(0),
     );
     const statementPayments = await this.prisma.paymentReceived.findMany({
@@ -320,14 +401,28 @@ export class InvoicesService {
       include: { invoice: { select: { number: true } } },
       orderBy: [{ paymentDate: 'asc' }, { createdAt: 'asc' }],
     });
-    const paymentRows = statementPayments.map((payment) =>
-      `<tr><td>${payment.paymentDate.toLocaleDateString('en-NG')}</td><td>${escapeHtml(payment.reference)}</td><td>${escapeHtml(payment.invoice.number)}</td><td>${escapeHtml(payment.method)}</td><td align="right">${money.format(Number(payment.amount))}</td></tr>`,
-    ).join('');
-    await this.mail?.send({
-      to: invoice.customer.email!,
-      subject: `Invoice ${invoice.number} and account statement from ${invoice.organization.name}`,
-      html: `<main style="max-width:900px;margin:auto;padding:32px;font-family:Arial,sans-serif;color:#20242c;border-top:8px solid #ff8500"><h1 style="margin:0">Invoice</h1><p>${escapeHtml(invoice.organization.name)}</p><p><strong>Invoice no.</strong> ${escapeHtml(invoice.number)}<br><strong>Payment terms:</strong> ${escapeHtml(invoice.paymentTerms)}<br><strong>Due date:</strong> ${invoice.dueDate.toLocaleDateString('en-NG')}</p><p><strong>Bill to:</strong> ${escapeHtml(invoice.customer.displayName)}${invoice.shippingAddress ? `<br><strong>Ship to:</strong> ${escapeHtml(invoice.shippingAddress)}` : ''}</p><table width="100%" cellspacing="0" cellpadding="10" style="border-collapse:collapse;background:#fff"><thead style="background:#f3f4f6"><tr><th align="left">Product/service</th><th align="left">Description</th><th>Qty</th><th align="right">Unit price</th><th>Tax</th><th align="right">Tax amount</th><th align="right">Amount</th></tr></thead><tbody>${rows}</tbody></table><p style="text-align:right">Subtotal: ${money.format(Number(invoice.subtotal))}<br>Tax: ${money.format(Number(invoice.taxTotal))}<br>Shipping: ${money.format(Number(invoice.shippingAmount))}</p><p style="text-align:right;font-size:18px"><strong>Total: ${money.format(Number(invoice.total))}</strong></p><p>${escapeHtml(invoice.notes || 'Thank you for your business.')}</p><hr style="margin:32px 0;border:0;border-top:1px solid #ddd"><h2>Customer statement</h2><p>Account activity and outstanding balances for ${escapeHtml(invoice.customer.displayName)}.</p><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Invoice</th><th align="left">Date</th><th align="left">Due</th><th align="left">Status</th><th align="right">Total</th><th align="right">Paid</th><th align="right">Credits</th><th align="right">Balance</th></tr></thead><tbody>${statementRows}</tbody></table></div><p style="text-align:right;font-size:18px"><strong>Outstanding balance: ${money.format(Number(outstanding))}</strong></p><h3>Payments received</h3><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Date</th><th align="left">Reference</th><th align="left">Invoice number</th><th align="left">Method</th><th align="right">Amount</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="5">No payments recorded.</td></tr>'}</tbody></table></div></main>`,
-    });
+    const paymentRows = statementPayments
+      .map(
+        (payment) =>
+          `<tr><td>${payment.paymentDate.toLocaleDateString('en-NG')}</td><td>${escapeHtml(payment.reference)}</td><td>${escapeHtml(payment.invoice.number)}</td><td>${escapeHtml(payment.method)}</td><td align="right">${money.format(Number(payment.amount))}</td></tr>`,
+      )
+      .join('');
+    if (!this.mail) {
+      this.logger.error(`Invoice email delivery is unavailable for invoice ${invoice.number}`);
+      throw new InvoiceDeliveryException();
+    }
+    try {
+      await this.mail.send({
+        to: customerEmail,
+        subject: `Invoice ${invoice.number} and account statement from ${invoice.organization.name}`,
+        html: `<main style="max-width:900px;margin:auto;padding:32px;font-family:Arial,sans-serif;color:#20242c;border-top:8px solid #ff8500"><h1 style="margin:0">Invoice</h1><p>${escapeHtml(invoice.organization.name)}</p><p><strong>Invoice no.</strong> ${escapeHtml(invoice.number)}<br><strong>Payment terms:</strong> ${escapeHtml(invoice.paymentTerms)}<br><strong>Due date:</strong> ${invoice.dueDate.toLocaleDateString('en-NG')}</p><p><strong>Bill to:</strong> ${escapeHtml(invoice.customer.displayName)}${invoice.shippingAddress ? `<br><strong>Ship to:</strong> ${escapeHtml(invoice.shippingAddress)}` : ''}</p><table width="100%" cellspacing="0" cellpadding="10" style="border-collapse:collapse;background:#fff"><thead style="background:#f3f4f6"><tr><th align="left">Product/service</th><th align="left">Description</th><th>Qty</th><th align="right">Unit price</th><th>Tax</th><th align="right">Tax amount</th><th align="right">Amount</th></tr></thead><tbody>${rows}</tbody></table><p style="text-align:right">Subtotal: ${money.format(Number(invoice.subtotal))}<br>Tax: ${money.format(Number(invoice.taxTotal))}<br>Shipping: ${money.format(Number(invoice.shippingAmount))}</p><p style="text-align:right;font-size:18px"><strong>Total: ${money.format(Number(invoice.total))}</strong></p><p>${escapeHtml(invoice.notes || 'Thank you for your business.')}</p><hr style="margin:32px 0;border:0;border-top:1px solid #ddd"><h2>Customer statement</h2><p>Account activity and outstanding balances for ${escapeHtml(invoice.customer.displayName)}.</p><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Invoice</th><th align="left">Date</th><th align="left">Due</th><th align="left">Status</th><th align="right">Total</th><th align="right">Paid</th><th align="right">Credits</th><th align="right">Balance</th></tr></thead><tbody>${statementRows}</tbody></table></div><p style="text-align:right;font-size:18px"><strong>Outstanding balance: ${money.format(Number(outstanding))}</strong></p><h3>Payments received</h3><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Date</th><th align="left">Reference</th><th align="left">Invoice number</th><th align="left">Method</th><th align="right">Amount</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="5">No payments recorded.</td></tr>'}</tbody></table></div></main>`,
+      });
+    } catch (error) {
+      this.logger.error(
+        `Invoice email delivery failed for invoice ${invoice.number}: ${error instanceof Error ? error.message : 'Unknown mail error'}`,
+      );
+      throw new InvoiceDeliveryException();
+    }
 
     return { sent: true };
   }

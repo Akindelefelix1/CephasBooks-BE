@@ -19,11 +19,7 @@ export class MailService {
     const from = this.config.get<string>('EMAIL_FROM');
 
     if (!url || !token || !from) {
-      if (this.config.get('NODE_ENV') === 'production') {
-        throw new ServiceUnavailableException('Email delivery is not configured');
-      }
-      this.logger.warn(`Email delivery is not configured; skipped email to ${input.to}`);
-      return;
+      throw new ServiceUnavailableException('Email delivery is not configured');
     }
 
     const response = url.toLowerCase().includes('zeptomail')

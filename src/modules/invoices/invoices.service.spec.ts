@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { jest } from '@jest/globals';
-import { InvoicesService } from './invoices.service.ts';
+import { InvoiceDeliveryException, InvoicesService } from './invoices.service.ts';
 
 describe('InvoicesService', () => {
   it('derives and stores a term for legacy clients that only send a due date', async () => {
@@ -140,13 +140,197 @@ describe('InvoicesService', () => {
     expect((data.subtotal as Prisma.Decimal).toString()).toBe('20000');
     expect((data.taxTotal as Prisma.Decimal).toString()).toBe('1500');
     expect((data.total as Prisma.Decimal).toString()).toBe('24000');
+    const items = (
+      data.items as {
+        create: Array<{ lineTotal: Prisma.Decimal; taxAmount: Prisma.Decimal }>;
+      }
+    ).create;
+    expect(items[0]?.lineTotal.toString()).toBe('20000');
+    expect(items[0]?.taxAmount.toString()).toBe('1500');
+  });
+
+  it('returns an explicit email failure after saving an invoice so offline sync can retry delivery only', async () => {
+    const create = jest.fn().mockImplementation((request) =>
+      Promise.resolve({
+        ...request.data,
+        id: 'invoice-1',
+      }),
+    );
+    const service = new InvoicesService({
+      customer: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'customer',
+          branchId: null,
+          paymentTermsDays: 30,
+          email: 'customer@example.com',
+        }),
+      },
+      organization: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ baseCurrency: 'NGN' }),
+      },
+      invoice: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create,
+      },
+      $transaction: jest.fn().mockImplementation((operation) => operation({ invoice: { create } })),
+    } as never);
+    jest.spyOn(service, 'send').mockRejectedValue(new InvoiceDeliveryException());
+
+    const result = await service.create(
+      'org-a',
+      { id: 'actor-a', role: 'OWNER' },
+      {
+        customerId: 'customer',
+        issueDate: '2026-09-28',
+        sendEmail: true,
+        items: [
+          {
+            name: 'Books',
+            description: 'Printed books',
+            quantity: 1,
+            unitPrice: 100,
+            taxRate: 0,
+          },
+        ],
+      },
+    );
+
+    expect(result).toMatchObject({
+      id: 'invoice-1',
+      status: 'SENT',
+      emailSent: false,
+      emailError:
+        'Invoice was saved, but email delivery failed. Verify email configuration and retry sending.',
+    });
+  });
+
+  it('rejects send requests before creating an invoice when the customer has no email', async () => {
+    const create = jest.fn();
+    const service = new InvoicesService({
+      customer: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'customer',
+          branchId: null,
+          paymentTermsDays: 30,
+          email: null,
+        }),
+      },
+      invoice: { create },
+      $transaction: jest.fn().mockImplementation((operation) => operation({ invoice: { create } })),
+    } as never);
+
+    await expect(
+      service.create(
+        'org-a',
+        { id: 'actor-a', role: 'OWNER' },
+        {
+          customerId: 'customer',
+          issueDate: '2026-09-28',
+          sendEmail: true,
+          items: [
+            {
+              name: 'Books',
+              description: 'Printed books',
+              quantity: 1,
+              unitPrice: 100,
+              taxRate: 0,
+            },
+          ],
+        },
+      ),
+    ).rejects.toThrow('This customer does not have an email address');
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('rejects send requests in a foreign currency before creating an invoice', async () => {
+    const create = jest.fn();
+    const service = new InvoicesService({
+      customer: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'customer',
+          branchId: null,
+          paymentTermsDays: 30,
+          email: 'customer@example.com',
+        }),
+      },
+      organization: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ baseCurrency: 'NGN' }),
+      },
+      invoice: { findMany: jest.fn().mockResolvedValue([]), create },
+      $transaction: jest.fn().mockImplementation((operation) => operation({ invoice: { create } })),
+    } as never);
+
+    await expect(
+      service.create(
+        'org-a',
+        { id: 'actor-a', role: 'OWNER' },
+        {
+          customerId: 'customer',
+          currency: 'USD',
+          issueDate: '2026-09-28',
+          sendEmail: true,
+          items: [
+            {
+              name: 'Books',
+              description: 'Printed books',
+              quantity: 1,
+              unitPrice: 100,
+              taxRate: 0,
+            },
+          ],
+        },
+      ),
+    ).rejects.toThrow('Credit sales must use the organization base currency');
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('surfaces provider errors as retryable invoice delivery failures', async () => {
+    const invoice = {
+      id: 'invoice-1',
+      status: 'SENT',
+      number: 'INV-00001',
+      currency: 'NGN',
+      paymentTerms: 'Net 30',
+      issueDate: new Date('2026-09-28T00:00:00.000Z'),
+      dueDate: new Date('2026-10-28T00:00:00.000Z'),
+      subtotal: new Prisma.Decimal(100),
+      taxTotal: new Prisma.Decimal(0),
+      shippingAmount: new Prisma.Decimal(0),
+      total: new Prisma.Decimal(100),
+      paidAmount: new Prisma.Decimal(0),
+      creditedAmount: new Prisma.Decimal(0),
+      notes: null,
+      shippingAddress: null,
+      customerId: 'customer',
+      customer: { displayName: 'Customer', email: 'customer@example.com' },
+      organization: { name: 'Example Books' },
+      items: [],
+    };
+    const mail = { send: jest.fn().mockRejectedValue(new Error('provider timeout')) };
+    const service = new InvoicesService(
+      {
+        invoice: {
+          findFirst: jest.fn().mockResolvedValue(invoice),
+          findMany: jest.fn().mockResolvedValue([invoice]),
+        },
+        paymentReceived: { findMany: jest.fn().mockResolvedValue([]) },
+      } as never,
+      undefined,
+      mail as never,
+    );
+
+    await expect(
+      service.send('org-a', 'invoice-1', { id: 'actor-a', role: 'OWNER' }),
+    ).rejects.toBeInstanceOf(InvoiceDeliveryException);
   });
 
   it('uses the tax rate version effective on the invoice issue date', async () => {
     const create = jest.fn().mockImplementation((request) => Promise.resolve(request.data));
     const service = new InvoicesService({
       customer: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'customer', branchId: null, paymentTermsDays: 30 }),
+        findFirst: jest
+          .fn()
+          .mockResolvedValue({ id: 'customer', branchId: null, paymentTermsDays: 30 }),
       },
       organization: {
         findUniqueOrThrow: jest.fn().mockResolvedValue({
@@ -156,35 +340,39 @@ describe('InvoicesService', () => {
         }),
       },
       taxRate: {
-        findMany: jest.fn().mockResolvedValue([{
-          id: 'rate-id',
-          organizationId: 'org-a',
-          countryCode: 'NG',
-          jurisdiction: null,
-          name: 'Standard VAT',
-          rate: new Prisma.Decimal(10),
-          description: null,
-          isActive: true,
-          isDefault: true,
-          version: 2,
-          effectiveFrom: new Date('2026-07-01T00:00:00.000Z'),
-          effectiveTo: null,
-          revisions: [{
-            id: 'revision-id',
-            taxRateId: 'rate-id',
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'rate-id',
+            organizationId: 'org-a',
             countryCode: 'NG',
             jurisdiction: null,
             name: 'Standard VAT',
-            rate: new Prisma.Decimal(7.5),
+            rate: new Prisma.Decimal(10),
             description: null,
             isActive: true,
             isDefault: true,
-            version: 1,
-            effectiveFrom: new Date('2020-01-01T00:00:00.000Z'),
-            effectiveTo: new Date('2026-06-30T00:00:00.000Z'),
-            createdAt: new Date('2026-07-01T00:00:00.000Z'),
-          }],
-        }]),
+            version: 2,
+            effectiveFrom: new Date('2026-07-01T00:00:00.000Z'),
+            effectiveTo: null,
+            revisions: [
+              {
+                id: 'revision-id',
+                taxRateId: 'rate-id',
+                countryCode: 'NG',
+                jurisdiction: null,
+                name: 'Standard VAT',
+                rate: new Prisma.Decimal(7.5),
+                description: null,
+                isActive: true,
+                isDefault: true,
+                version: 1,
+                effectiveFrom: new Date('2020-01-01T00:00:00.000Z'),
+                effectiveTo: new Date('2026-06-30T00:00:00.000Z'),
+                createdAt: new Date('2026-07-01T00:00:00.000Z'),
+              },
+            ],
+          },
+        ]),
       },
       invoice: {
         findMany: jest.fn().mockResolvedValue([]),
@@ -202,21 +390,25 @@ describe('InvoicesService', () => {
         dueDate: '2026-07-30',
         paymentTerms: 'Net 30',
         paymentTermsDays: 30,
-        items: [{
-          name: 'Books',
-          description: 'Printed books',
-          quantity: 1,
-          unitPrice: 100,
-          taxRateId: 'rate-id',
-          taxRateVersion: 1,
-          taxRate: 10,
-        }],
+        items: [
+          {
+            name: 'Books',
+            description: 'Printed books',
+            quantity: 1,
+            unitPrice: 100,
+            taxRateId: 'rate-id',
+            taxRateVersion: 1,
+            taxRate: 10,
+          },
+        ],
       },
     );
 
-    const data = (create.mock.calls[0]?.[0] as {
-      data: { items: { create: Array<{ taxRate: Prisma.Decimal; taxRateVersion: number }> } };
-    }).data;
+    const data = (
+      create.mock.calls[0]?.[0] as {
+        data: { items: { create: Array<{ taxRate: Prisma.Decimal; taxRateVersion: number }> } };
+      }
+    ).data;
     expect(data.items.create[0]?.taxRate.toString()).toBe('7.5');
     expect(data.items.create[0]?.taxRateVersion).toBe(1);
   });
@@ -224,7 +416,9 @@ describe('InvoicesService', () => {
   it('rejects a tax rate version that is not effective on the invoice issue date', async () => {
     const service = new InvoicesService({
       customer: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'customer', branchId: null, paymentTermsDays: 30 }),
+        findFirst: jest
+          .fn()
+          .mockResolvedValue({ id: 'customer', branchId: null, paymentTermsDays: 30 }),
       },
       organization: {
         findUniqueOrThrow: jest.fn().mockResolvedValue({
@@ -234,57 +428,65 @@ describe('InvoicesService', () => {
         }),
       },
       taxRate: {
-        findMany: jest.fn().mockResolvedValue([{
-          id: 'rate-id',
-          countryCode: 'NG',
-          jurisdiction: null,
-          name: 'Standard VAT',
-          rate: new Prisma.Decimal(10),
-          description: null,
-          isActive: true,
-          isDefault: true,
-          version: 2,
-          effectiveFrom: new Date('2026-07-01T00:00:00.000Z'),
-          effectiveTo: null,
-          revisions: [{
-            id: 'revision-id',
-            taxRateId: 'rate-id',
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'rate-id',
             countryCode: 'NG',
             jurisdiction: null,
             name: 'Standard VAT',
-            rate: new Prisma.Decimal(7.5),
+            rate: new Prisma.Decimal(10),
             description: null,
             isActive: true,
             isDefault: true,
-            version: 1,
-            effectiveFrom: new Date('2020-01-01T00:00:00.000Z'),
-            effectiveTo: new Date('2026-06-30T00:00:00.000Z'),
-            createdAt: new Date('2026-07-01T00:00:00.000Z'),
-          }],
-        }]),
+            version: 2,
+            effectiveFrom: new Date('2026-07-01T00:00:00.000Z'),
+            effectiveTo: null,
+            revisions: [
+              {
+                id: 'revision-id',
+                taxRateId: 'rate-id',
+                countryCode: 'NG',
+                jurisdiction: null,
+                name: 'Standard VAT',
+                rate: new Prisma.Decimal(7.5),
+                description: null,
+                isActive: true,
+                isDefault: true,
+                version: 1,
+                effectiveFrom: new Date('2020-01-01T00:00:00.000Z'),
+                effectiveTo: new Date('2026-06-30T00:00:00.000Z'),
+                createdAt: new Date('2026-07-01T00:00:00.000Z'),
+              },
+            ],
+          },
+        ]),
       },
     } as never);
 
-    await expect(service.create(
-      'org-a',
-      { id: 'actor-a', role: 'OWNER' },
-      {
-        customerId: 'customer',
-        issueDate: '2026-07-01',
-        dueDate: '2026-07-31',
-        paymentTerms: 'Net 30',
-        paymentTermsDays: 30,
-        items: [{
-          name: 'Books',
-          description: 'Printed books',
-          quantity: 1,
-          unitPrice: 100,
-          taxRateId: 'rate-id',
-          taxRateVersion: 1,
-          taxRate: 7.5,
-        }],
-      },
-    )).rejects.toThrow('not effective on the invoice issue date');
+    await expect(
+      service.create(
+        'org-a',
+        { id: 'actor-a', role: 'OWNER' },
+        {
+          customerId: 'customer',
+          issueDate: '2026-07-01',
+          dueDate: '2026-07-31',
+          paymentTerms: 'Net 30',
+          paymentTermsDays: 30,
+          items: [
+            {
+              name: 'Books',
+              description: 'Printed books',
+              quantity: 1,
+              unitPrice: 100,
+              taxRateId: 'rate-id',
+              taxRateVersion: 1,
+              taxRate: 7.5,
+            },
+          ],
+        },
+      ),
+    ).rejects.toThrow('not effective on the invoice issue date');
   });
 
   it('derives and stores terms when older clients only submit a due date', async () => {

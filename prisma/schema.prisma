@@ -1143,6 +1143,7 @@ model InvoiceItem {
   taxRateVersion Int?
   taxName        String   @default("No tax") @db.VarChar(100)
   taxAmount      Decimal  @default(0) @db.Decimal(19, 4)
+  /// Quantity multiplied by unit price, before tax.
   lineTotal      Decimal  @db.Decimal(19, 4)
   invoice        Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   taxRateSetting TaxRate? @relation("InvoiceItemTaxRate", fields: [taxRateId], references: [id], onDelete: SetNull)
