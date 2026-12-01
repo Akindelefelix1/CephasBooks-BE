@@ -1,4 +1,9 @@
-﻿import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ForbiddenException, HttpException, HttpStatus, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -17,6 +22,7 @@ import { RegisterDto } from './dto/register.dto.ts';
 import { VerifyEmailDto } from './dto/verify-email.dto.ts';
 import { UpdateProfileDto } from './dto/update-profile.dto.ts';
 import { ChangePasswordDto } from './dto/change-password.dto.ts';
+import { isDisposableEmailAddress } from './disposable-email.ts';
 
 const VERIFICATION_CODE_TTL_SECONDS = 15 * 60;
 const VERIFICATION_CODE_TTL_MS = VERIFICATION_CODE_TTL_SECONDS * 1000;
@@ -46,6 +52,10 @@ export class AuthService {
 
   async register(dto: RegisterDto): Promise<VerificationPending> {
     const email = dto.email.trim().toLowerCase();
+    if (isDisposableEmailAddress(email))
+      throw new BadRequestException(
+        'Disposable email addresses are not allowed. Use a permanent email address to register.',
+      );
     const slug = `${dto.organizationName
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')

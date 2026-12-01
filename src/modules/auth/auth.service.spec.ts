@@ -2,11 +2,31 @@
 import { ConfigService } from '@nestjs/config';
 import { jest } from '@jest/globals';
 import { JwtService } from '@nestjs/jwt';
+import { BadRequestException } from '@nestjs/common';
 import { AuthService } from './auth.service.ts';
 import { PrismaService } from '../../database/prisma.service.ts';
 import { MailService } from '../mail/mail.service.ts';
 
 describe('AuthService', () => {
+  it('rejects disposable email registrations before creating database records', async () => {
+    const transaction = jest.fn();
+    const service = new AuthService(
+      { $transaction: transaction } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+
+    await expect(
+      service.register({
+        organizationName: 'Example Company',
+        email: 'person@mailinator.com',
+        password: 'StrongPass123',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
   it('rejects unknown credentials without revealing which field failed', async () => {
     const module = await Test.createTestingModule({
       providers: [
