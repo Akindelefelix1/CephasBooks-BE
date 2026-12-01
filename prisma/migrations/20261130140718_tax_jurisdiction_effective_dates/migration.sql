@@ -1,26 +1,30 @@
 ALTER TABLE "Organization"
-ADD COLUMN "taxJurisdiction" VARCHAR(120);
+ADD COLUMN IF NOT EXISTS "taxJurisdiction" VARCHAR(120);
 
 ALTER TABLE "TaxRate"
-ADD COLUMN "countryCode" CHAR(2) NOT NULL DEFAULT 'NG',
-ADD COLUMN "jurisdiction" VARCHAR(120),
-ADD COLUMN "isDefault" BOOLEAN NOT NULL DEFAULT false,
-ADD COLUMN "effectiveFrom" DATE NOT NULL DEFAULT DATE '1900-01-01',
-ADD COLUMN "effectiveTo" DATE;
+ADD COLUMN IF NOT EXISTS "countryCode" CHAR(2) NOT NULL DEFAULT 'NG',
+ADD COLUMN IF NOT EXISTS "jurisdiction" VARCHAR(120),
+ADD COLUMN IF NOT EXISTS "isDefault" BOOLEAN NOT NULL DEFAULT false,
+ADD COLUMN IF NOT EXISTS "effectiveFrom" DATE NOT NULL DEFAULT DATE '1900-01-01',
+ADD COLUMN IF NOT EXISTS "effectiveTo" DATE;
 
 UPDATE "TaxRate" t
 SET "countryCode" = o."countryCode"
 FROM "Organization" o
 WHERE o."id" = t."organizationId";
 
+UPDATE "TaxRate"
+SET "effectiveFrom" = CURRENT_DATE
+WHERE "effectiveFrom" = DATE '1900-01-01';
+
 ALTER TABLE "TaxRateRevision"
-ADD COLUMN "countryCode" CHAR(2) NOT NULL DEFAULT 'NG',
-ADD COLUMN "jurisdiction" VARCHAR(120),
-ADD COLUMN "description" VARCHAR(500),
-ADD COLUMN "isActive" BOOLEAN NOT NULL DEFAULT true,
-ADD COLUMN "isDefault" BOOLEAN NOT NULL DEFAULT false,
-ADD COLUMN "effectiveFrom" DATE NOT NULL DEFAULT DATE '1900-01-01',
-ADD COLUMN "effectiveTo" DATE NOT NULL DEFAULT DATE '1900-01-01';
+ADD COLUMN IF NOT EXISTS "countryCode" CHAR(2) NOT NULL DEFAULT 'NG',
+ADD COLUMN IF NOT EXISTS "jurisdiction" VARCHAR(120),
+ADD COLUMN IF NOT EXISTS "description" VARCHAR(500),
+ADD COLUMN IF NOT EXISTS "isActive" BOOLEAN NOT NULL DEFAULT true,
+ADD COLUMN IF NOT EXISTS "isDefault" BOOLEAN NOT NULL DEFAULT false,
+ADD COLUMN IF NOT EXISTS "effectiveFrom" DATE NOT NULL DEFAULT DATE '1900-01-01',
+ADD COLUMN IF NOT EXISTS "effectiveTo" DATE NOT NULL DEFAULT DATE '1900-01-01';
 
 UPDATE "TaxRateRevision" r
 SET "countryCode" = t."countryCode",
@@ -29,10 +33,10 @@ SET "countryCode" = t."countryCode",
 FROM "TaxRate" t
 WHERE t."id" = r."taxRateId";
 
-CREATE INDEX "TaxRate_scope_effective_idx"
+CREATE INDEX IF NOT EXISTS "TaxRate_scope_effective_idx"
 ON "TaxRate"("organizationId", "countryCode", "jurisdiction", "effectiveFrom");
 
-CREATE UNIQUE INDEX "TaxRate_one_active_default_per_jurisdiction"
+CREATE UNIQUE INDEX IF NOT EXISTS "TaxRate_one_active_default_per_jurisdiction"
 ON "TaxRate"("organizationId", "countryCode", lower(COALESCE("jurisdiction", '')))
 WHERE "isDefault" = true AND "isActive" = true;
 
@@ -69,16 +73,25 @@ WHERE o."countryCode" = 'NG'
     WHERE t."organizationId" = o."id" AND t."name" = 'Tax Exempt'
   );
 
-UPDATE "TaxRate"
+UPDATE "TaxRate" t
 SET "isDefault" = true
-WHERE "countryCode" = 'NG' AND "name" = 'Standard VAT' AND "rate" = 7.5
-  AND "isActive" = true
+FROM "Organization" o
+WHERE o."id" = t."organizationId"
+  AND o."countryCode" = 'NG'
+  AND t."countryCode" = 'NG'
+  AND t."isActive" = true
+  AND upper(COALESCE(o."onboardingData"->'tax'->>'vatRegistered', 'YES')) <> 'NO'
+  AND t."name" = CASE
+    WHEN o."onboardingData"->'tax'->>'salesVatRate' = '0%' THEN 'Zero-Rated'
+    WHEN o."onboardingData"->'tax'->>'salesVatRate' = 'Exempt' THEN 'Tax Exempt'
+    ELSE 'Standard VAT'
+  END
   AND NOT EXISTS (
     SELECT 1 FROM "TaxRate" t2
-    WHERE t2."organizationId" = "TaxRate"."organizationId"
+    WHERE t2."organizationId" = t."organizationId"
       AND t2."countryCode" = 'NG' AND t2."isDefault" = true AND t2."isActive" = true
       AND t2."jurisdiction" IS NULL
-      AND t2."id" <> "TaxRate"."id"
+      AND t2."id" <> t."id"
   );
 
 ALTER TABLE "TaxRate"
