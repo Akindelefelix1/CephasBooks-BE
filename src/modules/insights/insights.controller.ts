@@ -35,6 +35,12 @@ export class InsightsController {
   @Get('analytics') analytics(@CurrentUser() u: AuthUser, @Query() q: Record<string, string>) {
     return this.insights.analytics(u.organizationId, q);
   }
+  @Get('report-data') reportData(
+    @CurrentUser() u: AuthUser,
+    @Query() q: Record<string, string>,
+  ) {
+    return this.insights.reportData(u.organizationId, q);
+  }
   @Get('saved-reports') savedReports(
     @CurrentUser() u: AuthUser,
     @Query() q: Record<string, string>,

@@ -248,6 +248,11 @@ export class OfflineService {
       load('settings.manage', '/workflow/rules?', () => workflow.rules(org, {})),
       load('reports.view', '/insights/reports?', () => insights.reports(org, {})),
       load('reports.view', '/insights/analytics?', () => insights.analytics(org, {})),
+      ...(['EXECUTIVE', 'PROFIT_LOSS', 'CASH_FLOW', 'RECEIVABLES', 'PAYABLES', 'INVENTORY', 'PROJECTS'] as const).map((type) =>
+        load('reports.view', `/insights/report-data?type=${type}`, () =>
+          insights.reportData(org, { type }),
+        ),
+      ),
       load('reports.view', '/insights/saved-reports?archived=', () => insights.savedReports(org, {})),
       load('reports.view', '/insights/saved-reports?archived=true', () => insights.savedReports(org, { archived: 'true' })),
       load('reports.view', '/insights/saved-reports?archived=all', () => insights.savedReports(org, { archived: 'all' })),

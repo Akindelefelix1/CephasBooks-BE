@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma, SyncStatus } from '@prisma/client';
+import { InsightReportType, Prisma, SyncStatus } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service.ts';
 import type { RunSyncDto, SavedReportDto, WorkbookDto } from './dto/insights.dto.ts';
 
@@ -9,9 +9,12 @@ export class InsightsService {
 
   async reports(org: string, q: Record<string, string>) {
     const dates = this.dates(q);
+    const timestamps = this.timestamps(q);
     const [
       organization,
       invoices,
+      posSales,
+      posReturns,
       expenses,
       bills,
       payments,
@@ -38,6 +41,18 @@ export class InsightsService {
           status: true,
           issueDate: true,
         },
+      }),
+      this.db.posSale.aggregate({
+        where: {
+          organizationId: org,
+          status: 'COMPLETED',
+          ...(timestamps ? { createdAt: timestamps } : {}),
+        },
+        _sum: { total: true },
+      }),
+      this.db.posReturn.aggregate({
+        where: { organizationId: org, ...(timestamps ? { createdAt: timestamps } : {}) },
+        _sum: { amount: true },
       }),
       this.db.expense.findMany({
         where: {
@@ -96,7 +111,7 @@ export class InsightsService {
     const revenue = invoices.reduce(
       (n, x) => n.add(x.total).sub(x.creditedAmount),
       new Prisma.Decimal(0),
-    );
+    ).add(posSales._sum.total ?? 0).sub(posReturns._sum.amount ?? 0);
     const expenseTotal = sum(expenses, 'amount').add(sum(bills, 'total'));
     const receivables = invoices.reduce(
       (n, x) => n.add(Prisma.Decimal.max(0, x.total.sub(x.paidAmount).sub(x.creditedAmount))),
@@ -162,7 +177,8 @@ export class InsightsService {
   async analytics(org: string, q: Record<string, string>) {
     const report = await this.reports(org, q);
     const dates = this.dates(q);
-    const [invoices, expenses, bills] = await Promise.all([
+    const timestamps = this.timestamps(q);
+    const [invoices, expenses, bills, posSales, posReturns] = await Promise.all([
       this.db.invoice.findMany({
         where: {
           organizationId: org,
@@ -186,6 +202,18 @@ export class InsightsService {
           ...(dates ? { issueDate: dates } : {}),
         },
         select: { issueDate: true, total: true },
+      }),
+      this.db.posSale.findMany({
+        where: {
+          organizationId: org,
+          status: 'COMPLETED',
+          ...(timestamps ? { createdAt: timestamps } : {}),
+        },
+        select: { createdAt: true, total: true },
+      }),
+      this.db.posReturn.findMany({
+        where: { organizationId: org, ...(timestamps ? { createdAt: timestamps } : {}) },
+        select: { createdAt: true, amount: true },
       }),
     ]);
     const months = new Map<string, { revenue: Prisma.Decimal; expenses: Prisma.Decimal }>();
@@ -217,12 +245,534 @@ export class InsightsService {
       b.expenses = b.expenses.add(x.total);
       months.set(k, b);
     }
+    for (const x of posSales) {
+      const k = bucket(x.createdAt);
+      const b = months.get(k) ?? {
+        revenue: new Prisma.Decimal(0),
+        expenses: new Prisma.Decimal(0),
+      };
+      b.revenue = b.revenue.add(x.total);
+      months.set(k, b);
+    }
+    for (const x of posReturns) {
+      const k = bucket(x.createdAt);
+      const b = months.get(k) ?? {
+        revenue: new Prisma.Decimal(0),
+        expenses: new Prisma.Decimal(0),
+      };
+      b.revenue = b.revenue.sub(x.amount);
+      months.set(k, b);
+    }
     return {
       ...report,
       trend: [...months.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([month, value]) => ({ month, ...value })),
     };
+  }
+
+  async reportData(org: string, q: Record<string, string>) {
+    const type = q.type as InsightReportType;
+    if (!Object.values(InsightReportType).includes(type))
+      throw new BadRequestException('Select a valid report type');
+
+    const dates = this.dates(q);
+    const timestamps = this.timestamps(q);
+    const range = { from: q.from || null, to: q.to || null };
+    const organization = await this.db.organization.findUniqueOrThrow({
+      where: { id: org },
+      select: { baseCurrency: true },
+    });
+    const currency = organization.baseCurrency;
+    const result = (
+      columns: string[],
+      rows: Array<Record<string, string | number | null>>,
+    ) => ({ type, currency, range, columns, rows });
+    const amount = (value: Prisma.Decimal | number) => new Prisma.Decimal(value).toString();
+    const day = (value: Date | null) => value?.toISOString().slice(0, 10) ?? '';
+
+    if (type === InsightReportType.EXECUTIVE) {
+      const report = await this.reports(org, q);
+      return result(
+        ['Metric', 'Value'],
+        Object.entries(report.metrics).map(([metric, value]) => ({
+          metric: metric.replace(/([A-Z])/g, ' $1'),
+          value: String(value),
+        })),
+      );
+    }
+
+    if (type === InsightReportType.PROFIT_LOSS) {
+      const [invoices, expenses, bills, posSales, posReturns] = await Promise.all([
+        this.db.invoice.findMany({
+          where: {
+            organizationId: org,
+            status: { in: ['SENT', 'PARTIALLY_PAID', 'PAID', 'OVERDUE'] },
+            ...(dates ? { issueDate: dates } : {}),
+          },
+          select: {
+            number: true,
+            issueDate: true,
+            currency: true,
+            total: true,
+            taxTotal: true,
+            creditedAmount: true,
+            customer: { select: { displayName: true } },
+          },
+          orderBy: { issueDate: 'desc' },
+        }),
+        this.db.expense.findMany({
+          where: {
+            organizationId: org,
+            status: 'APPROVED',
+            ...(dates ? { expenseDate: dates } : {}),
+          },
+          select: {
+            reference: true,
+            expenseDate: true,
+            merchant: true,
+            category: true,
+            amount: true,
+            taxAmount: true,
+            currency: true,
+          },
+          orderBy: { expenseDate: 'desc' },
+        }),
+        this.db.bill.findMany({
+          where: {
+            organizationId: org,
+            status: { in: ['APPROVED', 'PARTIALLY_PAID', 'PAID', 'OVERDUE'] },
+            ...(dates ? { issueDate: dates } : {}),
+          },
+          select: {
+            number: true,
+            issueDate: true,
+            currency: true,
+            total: true,
+            taxTotal: true,
+            supplier: { select: { displayName: true } },
+          },
+          orderBy: { issueDate: 'desc' },
+        }),
+        this.db.posSale.findMany({
+          where: {
+            organizationId: org,
+            status: 'COMPLETED',
+            ...(timestamps ? { createdAt: timestamps } : {}),
+          },
+          select: {
+            receiptNumber: true,
+            createdAt: true,
+            currency: true,
+            total: true,
+            taxTotal: true,
+            customer: { select: { displayName: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        }),
+        this.db.posReturn.findMany({
+          where: { organizationId: org, ...(timestamps ? { createdAt: timestamps } : {}) },
+          select: {
+            amount: true,
+            createdAt: true,
+            sale: {
+              select: {
+                receiptNumber: true,
+                currency: true,
+                customer: { select: { displayName: true } },
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        }),
+      ]);
+      const rows = [
+        ...invoices.map((invoice) => ({
+          date: day(invoice.issueDate),
+          reference: invoice.number,
+          description: invoice.customer.displayName,
+          type: 'Revenue',
+          income: amount(invoice.total.sub(invoice.creditedAmount)),
+          expense: '0',
+          tax: amount(invoice.taxTotal),
+          currency: invoice.currency,
+        })),
+        ...expenses.map((expense) => ({
+          date: day(expense.expenseDate),
+          reference: expense.reference,
+          description: `${expense.merchant} · ${expense.category}`,
+          type: 'Expense',
+          income: '0',
+          expense: amount(expense.amount),
+          tax: amount(expense.taxAmount),
+          currency: expense.currency,
+        })),
+        ...bills.map((bill) => ({
+          date: day(bill.issueDate),
+          reference: bill.number,
+          description: bill.supplier.displayName,
+          type: 'Supplier bill',
+          income: '0',
+          expense: amount(bill.total),
+          tax: amount(bill.taxTotal),
+          currency: bill.currency,
+        })),
+        ...posSales.map((sale) => ({
+          date: day(sale.createdAt),
+          reference: sale.receiptNumber,
+          description: sale.customer?.displayName ?? 'Point of sale',
+          type: 'POS sale',
+          income: amount(sale.total),
+          expense: '0',
+          tax: amount(sale.taxTotal),
+          currency: sale.currency,
+        })),
+        ...posReturns.map((returned) => ({
+          date: day(returned.createdAt),
+          reference: returned.sale.receiptNumber,
+          description: returned.sale.customer?.displayName ?? 'Point of sale return',
+          type: 'POS return',
+          income: amount(returned.amount.neg()),
+          expense: '0',
+          tax: '0',
+          currency: returned.sale.currency,
+        })),
+      ].sort((a, b) => b.date.localeCompare(a.date));
+      return result(
+        ['Date', 'Reference', 'Description', 'Type', 'Income', 'Expense', 'Tax', 'Currency'],
+        rows,
+      );
+    }
+
+    if (type === InsightReportType.CASH_FLOW) {
+      const transactions = await this.db.bankTransaction.findMany({
+        where: {
+          organizationId: org,
+          reversedAt: null,
+          ...(dates ? { transactionDate: dates } : {}),
+        },
+        select: {
+          transactionDate: true,
+          reference: true,
+          name: true,
+          description: true,
+          type: true,
+          amount: true,
+          reconciliationStatus: true,
+          bankAccount: { select: { name: true, currency: true } },
+        },
+        orderBy: { transactionDate: 'desc' },
+      });
+      return result(
+        ['Date', 'Account', 'Reference', 'Description', 'Direction', 'Amount', 'Status', 'Currency'],
+        transactions.map((transaction) => ({
+          date: day(transaction.transactionDate),
+          account: transaction.bankAccount.name,
+          reference: transaction.reference ?? '',
+          description: transaction.name || transaction.description,
+          direction: transaction.type === 'MONEY_IN' ? 'Money in' : 'Money out',
+          amount: amount(transaction.amount),
+          status: transaction.reconciliationStatus,
+          currency: transaction.bankAccount.currency,
+        })),
+      );
+    }
+
+    if (type === InsightReportType.RECEIVABLES) {
+      const invoiceWhere: Prisma.InvoiceWhereInput = {
+        organizationId: org,
+        status: { in: ['SENT', 'PARTIALLY_PAID', 'OVERDUE'] },
+      };
+      const creditInvoiceWhere: Prisma.InvoiceWhereInput = {
+        organizationId: org,
+        currency,
+        status: { notIn: ['DRAFT', 'VOID'] },
+      };
+      const [invoices, exposures, creditSales] = await Promise.all([
+        this.db.invoice.findMany({
+          where: { ...invoiceWhere, ...(dates ? { issueDate: dates } : {}) },
+          select: {
+            customerId: true,
+            number: true,
+            issueDate: true,
+            dueDate: true,
+            status: true,
+            currency: true,
+            total: true,
+            paidAmount: true,
+            creditedAmount: true,
+            customer: { select: { displayName: true, creditLimit: true } },
+          },
+          orderBy: { dueDate: 'asc' },
+        }),
+        this.db.invoice.groupBy({
+          by: ['customerId'],
+          where: creditInvoiceWhere,
+          _sum: { total: true, paidAmount: true, creditedAmount: true },
+        }),
+        this.db.posSale.findMany({
+          where: {
+            organizationId: org,
+            customerId: { not: null },
+            status: 'COMPLETED',
+            payments: { some: { method: 'CREDIT', status: 'APPROVED' } },
+          },
+          select: {
+            id: true,
+            customerId: true,
+            receiptNumber: true,
+            createdAt: true,
+            currency: true,
+            customer: { select: { displayName: true, creditLimit: true } },
+            payments: {
+              where: { method: 'CREDIT', status: 'APPROVED' },
+              select: { amount: true },
+            },
+            returns: { select: { creditAmount: true } },
+            creditPayments: { select: { amount: true } },
+          },
+        }),
+      ]);
+      const exposureByCustomer = new Map(
+        exposures.map((entry) => [
+          entry.customerId,
+          Prisma.Decimal.max(
+            0,
+            (entry._sum?.total ?? new Prisma.Decimal(0))
+              .sub(entry._sum?.paidAmount ?? new Prisma.Decimal(0))
+              .sub(entry._sum?.creditedAmount ?? new Prisma.Decimal(0)),
+          ),
+        ]),
+      );
+      const posBalances = new Map<
+        string,
+        { credit: Prisma.Decimal; returned: Prisma.Decimal; settled: Prisma.Decimal; balance: Prisma.Decimal }
+      >();
+      for (const sale of creditSales) {
+        if (!sale.customerId) continue;
+        const credit = sale.payments.reduce(
+          (sum, payment) => sum.add(payment.amount),
+          new Prisma.Decimal(0),
+        );
+        const returned = sale.returns.reduce(
+          (sum, item) => sum.add(item.creditAmount),
+          new Prisma.Decimal(0),
+        );
+        const settled = sale.creditPayments.reduce(
+          (sum, payment) => sum.add(payment.amount),
+          new Prisma.Decimal(0),
+        );
+        const current = Prisma.Decimal.max(0, credit.sub(returned).sub(settled));
+        posBalances.set(sale.id, { credit, returned, settled, balance: current });
+        exposureByCustomer.set(
+          sale.customerId,
+          (exposureByCustomer.get(sale.customerId) ?? new Prisma.Decimal(0)).add(current),
+        );
+      }
+      const creditColumns = (customerId: string, customerCreditLimit: Prisma.Decimal, rowCurrency: string) => {
+        if (rowCurrency !== currency) return { creditLimit: '', currentExposure: '', creditHeadroom: '' };
+        const customerExposure = exposureByCustomer.get(customerId) ?? new Prisma.Decimal(0);
+        return {
+          creditLimit: amount(customerCreditLimit),
+          currentExposure: amount(customerExposure),
+          creditHeadroom: amount(customerCreditLimit.sub(customerExposure)),
+        };
+      };
+      const rows = [
+        ...invoices.map((invoice) => ({
+          recordType: 'Invoice',
+          reference: invoice.number,
+          issueDate: day(invoice.issueDate),
+          dueDate: day(invoice.dueDate),
+          customer: invoice.customer.displayName,
+          status: invoice.status,
+          total: amount(invoice.total),
+          paid: amount(invoice.paidAmount),
+          creditNote: amount(invoice.creditedAmount),
+          balance: amount(
+            Prisma.Decimal.max(
+              0,
+              invoice.total.sub(invoice.paidAmount).sub(invoice.creditedAmount),
+            ),
+          ),
+          ...creditColumns(invoice.customerId, invoice.customer.creditLimit, invoice.currency),
+          currency: invoice.currency,
+        })),
+        ...creditSales.flatMap((sale) => {
+          const balances = posBalances.get(sale.id);
+          const issueDate = day(sale.createdAt);
+          if (
+            !sale.customerId ||
+            !sale.customer ||
+            !balances ||
+            !balances.balance.gt(0) ||
+            (range.from && issueDate < range.from) ||
+            (range.to && issueDate > range.to)
+          )
+            return [];
+          return [{
+            recordType: 'POS credit',
+            reference: sale.receiptNumber,
+            issueDate,
+            dueDate: '',
+            customer: sale.customer.displayName,
+            status: 'OUTSTANDING',
+            total: amount(balances.credit),
+            paid: amount(balances.settled),
+            creditNote: amount(balances.returned),
+            balance: amount(balances.balance),
+            ...creditColumns(sale.customerId, sale.customer.creditLimit, sale.currency),
+            currency: sale.currency,
+          }];
+        }),
+      ].sort((a, b) => a.issueDate.localeCompare(b.issueDate));
+      return result(
+        ['Record type', 'Reference', 'Issue date', 'Due date', 'Customer', 'Status', 'Total', 'Paid', 'Credit note / return', 'Balance', `Credit limit (${currency})`, `Current exposure (${currency})`, `Credit headroom (${currency})`, 'Currency'],
+        rows.filter((row) => Number(row.balance) > 0),
+      );
+    }
+
+    if (type === InsightReportType.PAYABLES) {
+      const bills = await this.db.bill.findMany({
+        where: {
+          organizationId: org,
+          status: { in: ['APPROVED', 'PARTIALLY_PAID', 'OVERDUE'] },
+          ...(dates ? { issueDate: dates } : {}),
+        },
+        select: {
+          number: true,
+          issueDate: true,
+          dueDate: true,
+          status: true,
+          currency: true,
+          total: true,
+          paidAmount: true,
+          supplier: { select: { displayName: true } },
+        },
+        orderBy: { dueDate: 'asc' },
+      });
+      return result(
+        ['Bill', 'Issue date', 'Due date', 'Supplier', 'Status', 'Bill total', 'Paid', 'Balance', 'Currency'],
+        bills
+          .map((bill) => ({
+            bill: bill.number,
+            issueDate: day(bill.issueDate),
+            dueDate: day(bill.dueDate),
+            supplier: bill.supplier.displayName,
+            status: bill.status,
+            total: amount(bill.total),
+            paid: amount(bill.paidAmount),
+            balance: amount(Prisma.Decimal.max(0, bill.total.sub(bill.paidAmount))),
+            currency: bill.currency,
+          }))
+          .filter((bill) => Number(bill.balance) > 0),
+      );
+    }
+
+    if (type === InsightReportType.INVENTORY) {
+      const [products, movements] = await Promise.all([
+        this.db.product.findMany({
+          where: { organizationId: org, type: 'PRODUCT' },
+          select: {
+            id: true,
+            sku: true,
+            name: true,
+            category: true,
+            isActive: true,
+            costPrice: true,
+            reorderLevel: true,
+          },
+          orderBy: { name: 'asc' },
+        }),
+        this.db.stockMovement.findMany({
+          where: {
+            organizationId: org,
+            ...(q.to ? { movementDate: { lte: this.date(q.to) } } : {}),
+          },
+          select: { productId: true, quantity: true, type: true },
+        }),
+      ]);
+      const stock = new Map<string, Prisma.Decimal>();
+      for (const movement of movements) {
+        const sign = ['ISSUE', 'TRANSFER_OUT'].includes(movement.type) ? -1 : 1;
+        stock.set(
+          movement.productId,
+          (stock.get(movement.productId) ?? new Prisma.Decimal(0)).add(
+            movement.quantity.mul(sign),
+          ),
+        );
+      }
+      return result(
+        ['SKU', 'Item', 'Category', 'Status', 'On hand', 'Reorder level', 'Unit cost', 'Stock value'],
+        products.map((product) => {
+          const quantity = stock.get(product.id) ?? new Prisma.Decimal(0);
+          return {
+            sku: product.sku,
+            item: product.name,
+            category: product.category ?? '',
+            status: product.isActive ? 'ACTIVE' : 'INACTIVE',
+            onHand: amount(quantity),
+            reorderLevel: amount(product.reorderLevel),
+            unitCost: amount(product.costPrice),
+            stockValue: amount(quantity.mul(product.costPrice)),
+          };
+        }),
+      );
+    }
+
+    const projects = await this.db.project.findMany({
+      where: { organizationId: org, ...(dates ? { startDate: dates } : {}) },
+      select: {
+        code: true,
+        name: true,
+        client: true,
+        owner: true,
+        status: true,
+        startDate: true,
+        endDate: true,
+        budget: true,
+        openingActualCost: true,
+        revenue: true,
+        id: true,
+      },
+      orderBy: { startDate: 'desc' },
+    });
+    const projectExpenses = await this.db.expense.groupBy({
+      by: ['projectId'],
+      where: {
+        organizationId: org,
+        projectId: { in: projects.map((project) => project.id) },
+        status: 'APPROVED',
+      },
+      _sum: { amount: true, taxAmount: true },
+    });
+    const costs = new Map(
+      projectExpenses.map((expense) => [
+        expense.projectId,
+        (expense._sum.amount ?? new Prisma.Decimal(0)).sub(
+          expense._sum.taxAmount ?? new Prisma.Decimal(0),
+        ),
+      ]),
+    );
+    return result(
+      ['Code', 'Project', 'Client', 'Owner', 'Status', 'Start date', 'End date', 'Budget', 'Actual cost', 'Revenue', 'Budget remaining'],
+      projects.map((project) => {
+        const actualCost = project.openingActualCost.add(costs.get(project.id) ?? 0);
+        return {
+          code: project.code,
+          project: project.name,
+          client: project.client ?? '',
+          owner: project.owner,
+          status: project.status,
+          startDate: day(project.startDate),
+          endDate: day(project.endDate),
+          budget: amount(project.budget),
+          actualCost: amount(actualCost),
+          revenue: amount(project.revenue),
+          budgetRemaining: amount(project.budget.sub(actualCost)),
+        };
+      }),
+    );
   }
 
   savedReports(org: string, q: Record<string, string>) {
@@ -346,6 +896,14 @@ export class InsightsService {
     const to = q.to ? this.date(q.to) : undefined;
     if (from && to && from > to) throw new BadRequestException('From date must be before to date');
     return { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) };
+  }
+  private timestamps(q: Record<string, string>) {
+    const range = this.dates(q);
+    if (!range) return undefined;
+    return {
+      ...(range.gte ? { gte: range.gte } : {}),
+      ...(range.lte ? { lt: new Date(range.lte.getTime() + 24 * 60 * 60 * 1000) } : {}),
+    };
   }
   private date(value: string) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new BadRequestException('Enter a valid date');
