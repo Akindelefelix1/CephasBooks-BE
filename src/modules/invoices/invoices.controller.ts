@@ -26,6 +26,11 @@ export class InvoicesController {
   @Get(':id') get(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.invoices.get(user.organizationId, id);
   }
+  @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT)
+  @Post(':id/void')
+  void(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: { reason: string }) {
+    return this.invoices.void(user.organizationId, id, { id: user.sub, role: user.role }, dto.reason);
+  }
   @Roles(Role.OWNER, Role.ADMIN, Role.ACCOUNTANT, Role.APPROVER)
   @Post(':id/send')
   send(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SendInvoiceDto = {}) {

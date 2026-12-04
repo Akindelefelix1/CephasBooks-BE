@@ -12,7 +12,7 @@ import { WorkflowService } from '../workflow/workflow.service.ts';
 import { MailService } from '../mail/mail.service.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
 import { assertMakerChecker } from '../../common/approval-separation.ts';
-import { postAutomaticJournal } from '../../common/automatic-accounting.ts';
+import { postAutomaticJournal, reverseAutomaticJournal } from '../../common/automatic-accounting.ts';
 import {
   customerCreditExposure,
   lockCustomerCredit,
@@ -282,6 +282,36 @@ export class InvoicesService {
       }
     }
     return invoice;
+  }
+  async void(organizationId: string, id: string, actor: { id: string; role: string }, reason: string) {
+    const explanation = reason.trim();
+    if (!explanation) throw new BadRequestException('A reason is required to void an invoice');
+    return this.prisma.$transaction(async (tx) => {
+      const invoice = await tx.invoice.findFirst({
+        where: { id, organizationId },
+        include: { payments: { select: { id: true } }, creditNotes: { where: { isVoid: false }, select: { id: true } } },
+      });
+      if (!invoice) throw new NotFoundException('Invoice not found');
+      if (invoice.status === 'VOID') throw new BadRequestException('Invoice is already void');
+      if (invoice.status === 'PAID' || invoice.paidAmount.gt(0) || invoice.payments.length)
+        throw new BadRequestException('Reverse or refund all payments before voiding this invoice');
+      if (invoice.creditedAmount.gt(0) || invoice.creditNotes.length)
+        throw new BadRequestException('Void active credit notes before voiding this invoice');
+      if (!['DRAFT', 'SENT', 'OVERDUE'].includes(invoice.status))
+        throw new BadRequestException('This invoice cannot be voided in its current status');
+      if (invoice.status !== 'DRAFT') {
+        await reverseAutomaticJournal(tx, {
+          organizationId,
+          number: `AUTO-INVOICE-${invoice.id}`,
+          reversalNumber: `AUTO-REV-INVOICE-${invoice.id}`,
+          journalDate: new Date(),
+          description: `Void invoice ${invoice.number}: ${explanation}`,
+        });
+      }
+      const updated = await tx.invoice.update({ where: { id }, data: { status: 'VOID' } });
+      await tx.auditLog.create({ data: { organizationId, actorId: actor.id, action: 'INVOICE_VOIDED', entityType: 'Invoice', entityId: id, metadata: { number: invoice.number, reason: explanation } } });
+      return { ...updated, voided: true };
+    });
   }
   async send(
     organizationId: string,
