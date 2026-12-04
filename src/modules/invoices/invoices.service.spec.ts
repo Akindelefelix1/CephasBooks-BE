@@ -380,6 +380,56 @@ describe('InvoicesService', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it('sends an over-limit invoice without requiring a credit override approval', async () => {
+    const draft = {
+      id: 'invoice-a',
+      status: 'DRAFT',
+      number: 'INV-00001',
+      currency: 'NGN',
+      paymentTerms: 'Net 30',
+      issueDate: new Date('2026-09-28T00:00:00.000Z'),
+      dueDate: new Date('2026-10-28T00:00:00.000Z'),
+      subtotal: new Prisma.Decimal(100),
+      taxTotal: new Prisma.Decimal(0),
+      shippingAmount: new Prisma.Decimal(0),
+      total: new Prisma.Decimal(100),
+      paidAmount: new Prisma.Decimal(0),
+      creditedAmount: new Prisma.Decimal(0),
+      notes: null,
+      shippingAddress: null,
+      customerId: 'customer-a',
+      customer: { displayName: 'Customer', email: 'customer@example.com', creditLimit: new Prisma.Decimal(0) },
+      organization: { name: 'Example Books', onboardingData: {} },
+      items: [],
+    };
+    const sent = { ...draft, status: 'SENT' };
+    const tx = {
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      organization: { findUniqueOrThrow: jest.fn().mockResolvedValue({ baseCurrency: 'NGN' }) },
+      invoice: {
+        findFirst: jest.fn().mockResolvedValue(draft),
+        update: jest.fn().mockResolvedValue(sent),
+      },
+      journal: { findFirst: jest.fn().mockResolvedValue({ id: 'existing-journal' }) },
+    };
+    const sendEmail = jest.fn().mockResolvedValue(undefined);
+    const service = new InvoicesService(
+      {
+        invoice: {
+          findFirst: jest.fn().mockResolvedValue(draft),
+          findMany: jest.fn().mockResolvedValue([sent]),
+        },
+        paymentReceived: { findMany: jest.fn().mockResolvedValue([]) },
+        $transaction: jest.fn().mockImplementation((operation) => operation(tx)),
+      } as never,
+      undefined,
+      { send: sendEmail } as never,
+    );
+
+    await expect(service.send('org-a', draft.id, { id: 'creator', role: 'OWNER' })).resolves.toEqual({ sent: true });
+    expect(tx.invoice.update).toHaveBeenCalledWith({ where: { id: draft.id }, data: { status: 'SENT' } });
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
   it('surfaces provider errors as retryable invoice delivery failures', async () => {
     const invoice = {
       id: 'invoice-1',
