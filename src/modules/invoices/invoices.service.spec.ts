@@ -376,7 +376,7 @@ describe('InvoicesService', () => {
           ],
         },
       ),
-    ).rejects.toThrow('Credit sales must use the organization base currency');
+    ).rejects.toThrow('Invoices must use the organization base currency before sending');
     expect(create).not.toHaveBeenCalled();
   });
 

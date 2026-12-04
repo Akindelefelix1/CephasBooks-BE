@@ -11,16 +11,11 @@ import { CreateInvoiceDto } from './dto/create-invoice.dto.ts';
 import { WorkflowService } from '../workflow/workflow.service.ts';
 import { MailService } from '../mail/mail.service.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
-import { assertMakerChecker } from '../../common/approval-separation.ts';
 import {
   postAutomaticJournal,
   reverseAutomaticJournal,
 } from '../../common/automatic-accounting.ts';
-import {
-  customerCreditExposure,
-  lockCustomerCredit,
-  requireCreditOverride,
-} from '../customers/customer-credit.ts';
+import { lockCustomerCredit } from '../customers/customer-credit.ts';
 import {
   addPaymentTermDays,
   calendarDaysBetween,
@@ -222,7 +217,7 @@ export class InvoicesService {
       );
     if (sendEmail && currency !== baseCurrency)
       throw new BadRequestException(
-        `Credit sales must use the organization base currency (${baseCurrency}) so customer limits can be checked accurately.`,
+        'Invoices must use the organization base currency before sending so accounting entries post accurately.',
       );
     const invoice = await this.prisma.$transaction(async (tx) => {
       const created = await tx.invoice.create({
@@ -385,6 +380,9 @@ export class InvoicesService {
     actor: { id: string; role: string; permissions?: string[] },
     approval: { creditLimitOverride?: boolean; creditLimitOverrideReason?: string } = {},
   ) {
+    // Keep legacy parameters accepted, but invoice delivery does not make credit-limit decisions.
+    void actor;
+    void approval;
     let invoice = await this.prisma.invoice.findFirst({
       where: { id, organizationId },
       include: { customer: true, items: true, organization: true },
@@ -396,6 +394,7 @@ export class InvoicesService {
       throw new BadRequestException('This customer does not have an email address');
     if (invoice.status === 'DRAFT') {
       invoice = await this.prisma.$transaction(async (tx) => {
+        // Serialize sends for this customer so concurrent requests cannot duplicate journal entries.
         await lockCustomerCredit(tx, organizationId, invoice!.customerId);
         const current = await tx.invoice.findFirst({
           where: { id, organizationId },
@@ -413,41 +412,8 @@ export class InvoicesService {
         ).baseCurrency;
         if (current.currency !== baseCurrency)
           throw new BadRequestException(
-            `Credit sales must use the organization base currency (${baseCurrency}) so customer limits can be checked accurately.`,
+            'Invoices must use the organization base currency before sending so accounting entries post accurately.',
           );
-        const exposure = await customerCreditExposure(tx, organizationId, current.customerId);
-        const invoiceBalance = Prisma.Decimal.max(
-          new Prisma.Decimal(0),
-          current.total.sub(current.paidAmount).sub(current.creditedAmount),
-        );
-        if (exposure.add(invoiceBalance).gt(current.customer.creditLimit)) {
-          requireCreditOverride(
-            actor,
-            approval.creditLimitOverride,
-            approval.creditLimitOverrideReason,
-          );
-          await assertMakerChecker(
-            tx,
-            organizationId,
-            'CREDIT_OVERRIDE',
-            current.createdById,
-            actor.id,
-          );
-          await tx.customerCreditOverrideApproval.create({
-            data: {
-              organizationId,
-              customerId: current.customerId,
-              requestedById: current.createdById,
-              approverId: actor.id,
-              targetType: 'INVOICE',
-              targetId: current.id,
-              creditLimit: current.customer.creditLimit,
-              existingExposure: exposure,
-              requestedAmount: invoiceBalance,
-              reason: approval.creditLimitOverrideReason!.trim(),
-            },
-          });
-        }
         const sent = await tx.invoice.update({ where: { id }, data: { status: 'SENT' } });
         await postAutomaticJournal(tx, {
           organizationId,
