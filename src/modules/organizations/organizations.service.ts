@@ -925,7 +925,8 @@ export class OrganizationsService {
     section: string,
     data: Record<string, unknown>,
   ) {
-    if (JSON.stringify(data).length > 100_000)
+    const payloadLimit = section === 'profile' && typeof data.logoUrl === 'string' ? 800_000 : 100_000;
+    if (JSON.stringify(data).length > payloadLimit)
       throw new BadRequestException('Organisation settings payload is too large');
     const items = data.items;
     if (section === 'branches' || section === 'currencies' || section === 'integrations') {
