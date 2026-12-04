@@ -9,6 +9,7 @@ import { PrismaService } from '../../database/prisma.service.ts';
 import { MailService } from '../mail/mail.service.ts';
 import { CreditNoteDto, CreateQuotationDto, PaymentDto } from './dto/sales.dto.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
+import { generateInvoiceNumber } from '../../common/invoice-number.ts';
 import { postAutomaticJournal, reverseAutomaticJournal } from '../../common/automatic-accounting.ts';
 import { lockCustomerCredit } from '../customers/customer-credit.ts';
 import { addPaymentTermDays, paymentTermLabel } from '../../common/payment-terms.ts';
@@ -132,15 +133,14 @@ export class SalesService {
     return { number: `QUO-${String(last + 1).padStart(5, '0')}` };
   }
   private async nextInvoiceNumber(org: string) {
-    const invoices = await this.prisma.invoice.findMany({
-      where: { organizationId: org },
-      select: { number: true },
-    });
-    const last = invoices.reduce((highest, invoice) => {
-      const match = /^INV-(\d+)$/i.exec(invoice.number);
-      return match ? Math.max(highest, Number(match[1])) : highest;
-    }, 0);
-    return `INV-${String(last + 1).padStart(5, '0')}`;
+    return generateInvoiceNumber(async (candidate) =>
+      Boolean(
+        await this.prisma.invoice.findFirst({
+          where: { organizationId: org, number: candidate },
+          select: { id: true },
+        }),
+      ),
+    );
   }
   async createQuotation(org: string, d: CreateQuotationDto) {
     await assertBranch(this.prisma, org, d.branchId);

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -11,6 +12,7 @@ import { CreateInvoiceDto } from './dto/create-invoice.dto.ts';
 import { WorkflowService } from '../workflow/workflow.service.ts';
 import { MailService } from '../mail/mail.service.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
+import { generateInvoiceNumber } from '../../common/invoice-number.ts';
 import {
   postAutomaticJournal,
   reverseAutomaticJournal,
@@ -85,15 +87,15 @@ export class InvoicesService {
     });
   }
   async nextNumber(organizationId: string) {
-    const invoices = await this.prisma.invoice.findMany({
-      where: { organizationId },
-      select: { number: true },
-    });
-    const last = invoices.reduce((highest, invoice) => {
-      const match = /^INV-(\d+)$/i.exec(invoice.number);
-      return match ? Math.max(highest, Number(match[1])) : highest;
-    }, 0);
-    return { number: `INV-${String(last + 1).padStart(5, '0')}` };
+    const number = await generateInvoiceNumber(async (candidate) =>
+      Boolean(
+        await this.prisma.invoice.findFirst({
+          where: { organizationId, number: candidate },
+          select: { id: true },
+        }),
+      ),
+    );
+    return { number };
   }
   async get(organizationId: string, id: string) {
     const invoice = await this.prisma.invoice.findFirst({
@@ -208,7 +210,13 @@ export class InvoicesService {
     const subtotal = items.reduce((sum, item) => sum.add(item.lineTotal), new Prisma.Decimal(0));
     const taxTotal = items.reduce((sum, item) => sum.add(item.taxAmount), new Prisma.Decimal(0));
     const shippingAmount = new Prisma.Decimal(dto.shippingAmount ?? 0);
-    const number = (await this.nextNumber(organizationId)).number;
+    const number = dto.number?.trim() || (await this.nextNumber(organizationId)).number;
+    const duplicateNumber = await this.prisma.invoice.findFirst({
+      where: { organizationId, number },
+      select: { id: true },
+    });
+    if (duplicateNumber)
+      throw new ConflictException('This invoice number is already in use. Generate a new number and try again.');
     const baseCurrency = organization.baseCurrency;
     const currency = dto.currency?.toUpperCase() ?? baseCurrency;
     if (dto.projectId && currency !== baseCurrency)
@@ -502,7 +510,7 @@ export class InvoicesService {
       await this.mail.send({
         to: customerEmail,
         subject: `Invoice ${invoice.number} and account statement from ${invoice.organization.name}`,
-        html: `<main style="max-width:900px;margin:auto;padding:32px;font-family:Arial,sans-serif;color:#20242c;border-top:8px solid #ff8500">${logoHtml}<h1 style="margin:0">Invoice</h1><p>${escapeHtml(invoice.organization.name)}</p><p><strong>Invoice no.</strong> ${escapeHtml(invoice.number)}<br><strong>Payment terms:</strong> ${escapeHtml(invoice.paymentTerms)}<br><strong>Due date:</strong> ${invoice.dueDate.toLocaleDateString('en-NG')}</p><p><strong>Bill to:</strong> ${escapeHtml(invoice.customer.displayName)}${invoice.shippingAddress ? `<br><strong>Ship to:</strong> ${escapeHtml(invoice.shippingAddress)}` : ''}</p><table width="100%" cellspacing="0" cellpadding="10" style="border-collapse:collapse;background:#fff"><thead style="background:#f3f4f6"><tr><th align="left">Product/service</th><th align="left">Description</th><th>Qty</th><th align="right">Unit price</th><th>Tax</th><th align="right">Tax amount</th><th align="right">Amount</th></tr></thead><tbody>${rows}</tbody></table><p style="text-align:right">Subtotal: ${money.format(Number(invoice.subtotal))}<br>Tax: ${money.format(Number(invoice.taxTotal))}<br>Shipping: ${money.format(Number(invoice.shippingAmount))}</p><p style="text-align:right;font-size:18px"><strong>Total: ${money.format(Number(invoice.total))}</strong></p><p>${escapeHtml(invoice.notes || 'Thank you for your business.')}</p><hr style="margin:32px 0;border:0;border-top:1px solid #ddd"><h2>Customer statement</h2><p>Account activity and outstanding balances for ${escapeHtml(invoice.customer.displayName)}.</p><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Invoice</th><th align="left">Date</th><th align="left">Due</th><th align="left">Status</th><th align="right">Total</th><th align="right">Paid</th><th align="right">Credits</th><th align="right">Balance</th></tr></thead><tbody>${statementRows}</tbody></table></div><p style="text-align:right;font-size:18px"><strong>Outstanding balance: ${money.format(Number(outstanding))}</strong></p><h3>Payments received</h3><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Date</th><th align="left">Reference</th><th align="left">Invoice number</th><th align="left">Method</th><th align="right">Amount</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="5">No payments recorded.</td></tr>'}</tbody></table></div></main>`,
+        html: `<main style="max-width:900px;margin:auto;padding:32px;font-family:Arial,sans-serif;color:#20242c;border-top:8px solid #ff8500">${logoHtml}<h1 style="margin:0">Invoice</h1><p>${escapeHtml(invoice.organization.name)}</p><p><strong>Invoice no.</strong> ${escapeHtml(invoice.number)}<br><strong>Invoice date:</strong> ${invoice.issueDate.toLocaleDateString('en-NG')}<br><strong>Payment terms:</strong> ${escapeHtml(invoice.paymentTerms)}<br><strong>Due date:</strong> ${invoice.dueDate.toLocaleDateString('en-NG')}</p><p><strong>Bill to:</strong> ${escapeHtml(invoice.customer.displayName)}${invoice.shippingAddress ? `<br><strong>Ship to:</strong> ${escapeHtml(invoice.shippingAddress)}` : ''}</p><table width="100%" cellspacing="0" cellpadding="10" style="border-collapse:collapse;background:#fff"><thead style="background:#f3f4f6"><tr><th align="left">Product/service</th><th align="left">Description</th><th>Qty</th><th align="right">Unit price</th><th>Tax</th><th align="right">Tax amount</th><th align="right">Amount</th></tr></thead><tbody>${rows}</tbody></table><p style="text-align:right">Subtotal: ${money.format(Number(invoice.subtotal))}<br>Tax: ${money.format(Number(invoice.taxTotal))}<br>Shipping: ${money.format(Number(invoice.shippingAmount))}</p><p style="text-align:right;font-size:18px"><strong>Total: ${money.format(Number(invoice.total))}</strong></p><p>${escapeHtml(invoice.notes || 'Thank you for your business.')}</p><hr style="margin:32px 0;border:0;border-top:1px solid #ddd"><h2>Customer statement</h2><p>Account activity and outstanding balances for ${escapeHtml(invoice.customer.displayName)}.</p><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Invoice</th><th align="left">Date</th><th align="left">Due</th><th align="left">Status</th><th align="right">Total</th><th align="right">Paid</th><th align="right">Credits</th><th align="right">Balance</th></tr></thead><tbody>${statementRows}</tbody></table></div><p style="text-align:right;font-size:18px"><strong>Outstanding balance: ${money.format(Number(outstanding))}</strong></p><h3>Payments received</h3><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Date</th><th align="left">Reference</th><th align="left">Invoice number</th><th align="left">Method</th><th align="right">Amount</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="5">No payments recorded.</td></tr>'}</tbody></table></div></main>`,
       });
     } catch (error) {
       this.logger.error(
