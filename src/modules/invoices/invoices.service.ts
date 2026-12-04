@@ -37,24 +37,38 @@ export class InvoiceDeliveryException extends ServiceUnavailableException {
 @Injectable()
 export class InvoicesService {
   private readonly logger = new Logger(InvoicesService.name);
+  private withOrganizationLogo<T extends { organization: { onboardingData?: unknown } }>(invoice: T) {
+    const root = this.asObject(invoice.organization.onboardingData);
+    const admin = this.asObject(root.admin);
+    const profile = this.asObject(admin.profile);
+    const { onboardingData: _onboardingData, ...organization } = invoice.organization;
+    return { ...invoice, organization: { ...organization, logoUrl: typeof profile.logoUrl === 'string' ? profile.logoUrl : undefined } };
+  }
+
+  private asObject(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  }
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly workflows?: WorkflowService,
     private readonly mail?: MailService,
   ) {}
-  list(organizationId: string) {
-    return this.prisma.invoice.findMany({
+  async list(organizationId: string) {
+    const invoices = await this.prisma.invoice.findMany({
       where: { organizationId },
       include: {
         customer: true,
         project: { select: { id: true, code: true, name: true } },
         items: true,
         payments: { orderBy: { paymentDate: 'desc' } },
-        organization: { select: { name: true, countryCode: true } },
+        organization: { select: { name: true, countryCode: true, onboardingData: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
+    return invoices.map((invoice) => this.withOrganizationLogo(invoice));
   }
   projects(organizationId: string) {
     return this.prisma.project.findMany({
@@ -81,11 +95,11 @@ export class InvoicesService {
         customer: true,
         project: { select: { id: true, code: true, name: true } },
         items: true,
-        organization: { select: { name: true, countryCode: true } },
+        organization: { select: { name: true, countryCode: true, onboardingData: true } },
       },
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
-    return invoice;
+    return this.withOrganizationLogo(invoice);
   }
   async create(
     organizationId: string,
@@ -357,7 +371,11 @@ export class InvoicesService {
       });
     }
     const money = new Intl.NumberFormat('en-NG', { style: 'currency', currency: invoice.currency });
-    const rows = invoice.items
+    const organizationRoot = this.asObject(invoice.organization.onboardingData);
+    const organizationAdmin = this.asObject(organizationRoot.admin);
+    const organizationProfile = this.asObject(organizationAdmin.profile);
+    const logoUrl = typeof organizationProfile.logoUrl === 'string' ? organizationProfile.logoUrl : '';
+    const logoHtml = logoUrl ? `<img src="${escapeHtml(logoUrl)}" alt="" style="display:block;max-width:180px;max-height:80px;object-fit:contain;margin-bottom:20px">` : '';    const rows = invoice.items
       .map(
         (item) =>
           `<tr><td>${escapeHtml(item.name)}</td><td>${escapeHtml(item.description)}</td><td align="center">${item.quantity.toString()}</td><td align="right">${money.format(Number(item.unitPrice))}</td><td>${escapeHtml(item.taxName)} (${Number(item.taxRate)}%)</td><td align="right">${money.format(Number(item.taxAmount))}</td><td align="right">${money.format(Number(item.lineTotal))}</td></tr>`,
@@ -415,7 +433,7 @@ export class InvoicesService {
       await this.mail.send({
         to: customerEmail,
         subject: `Invoice ${invoice.number} and account statement from ${invoice.organization.name}`,
-        html: `<main style="max-width:900px;margin:auto;padding:32px;font-family:Arial,sans-serif;color:#20242c;border-top:8px solid #ff8500"><h1 style="margin:0">Invoice</h1><p>${escapeHtml(invoice.organization.name)}</p><p><strong>Invoice no.</strong> ${escapeHtml(invoice.number)}<br><strong>Payment terms:</strong> ${escapeHtml(invoice.paymentTerms)}<br><strong>Due date:</strong> ${invoice.dueDate.toLocaleDateString('en-NG')}</p><p><strong>Bill to:</strong> ${escapeHtml(invoice.customer.displayName)}${invoice.shippingAddress ? `<br><strong>Ship to:</strong> ${escapeHtml(invoice.shippingAddress)}` : ''}</p><table width="100%" cellspacing="0" cellpadding="10" style="border-collapse:collapse;background:#fff"><thead style="background:#f3f4f6"><tr><th align="left">Product/service</th><th align="left">Description</th><th>Qty</th><th align="right">Unit price</th><th>Tax</th><th align="right">Tax amount</th><th align="right">Amount</th></tr></thead><tbody>${rows}</tbody></table><p style="text-align:right">Subtotal: ${money.format(Number(invoice.subtotal))}<br>Tax: ${money.format(Number(invoice.taxTotal))}<br>Shipping: ${money.format(Number(invoice.shippingAmount))}</p><p style="text-align:right;font-size:18px"><strong>Total: ${money.format(Number(invoice.total))}</strong></p><p>${escapeHtml(invoice.notes || 'Thank you for your business.')}</p><hr style="margin:32px 0;border:0;border-top:1px solid #ddd"><h2>Customer statement</h2><p>Account activity and outstanding balances for ${escapeHtml(invoice.customer.displayName)}.</p><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Invoice</th><th align="left">Date</th><th align="left">Due</th><th align="left">Status</th><th align="right">Total</th><th align="right">Paid</th><th align="right">Credits</th><th align="right">Balance</th></tr></thead><tbody>${statementRows}</tbody></table></div><p style="text-align:right;font-size:18px"><strong>Outstanding balance: ${money.format(Number(outstanding))}</strong></p><h3>Payments received</h3><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Date</th><th align="left">Reference</th><th align="left">Invoice number</th><th align="left">Method</th><th align="right">Amount</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="5">No payments recorded.</td></tr>'}</tbody></table></div></main>`,
+        html: `<main style="max-width:900px;margin:auto;padding:32px;font-family:Arial,sans-serif;color:#20242c;border-top:8px solid #ff8500">${logoHtml}<h1 style="margin:0">Invoice</h1><p>${escapeHtml(invoice.organization.name)}</p><p><strong>Invoice no.</strong> ${escapeHtml(invoice.number)}<br><strong>Payment terms:</strong> ${escapeHtml(invoice.paymentTerms)}<br><strong>Due date:</strong> ${invoice.dueDate.toLocaleDateString('en-NG')}</p><p><strong>Bill to:</strong> ${escapeHtml(invoice.customer.displayName)}${invoice.shippingAddress ? `<br><strong>Ship to:</strong> ${escapeHtml(invoice.shippingAddress)}` : ''}</p><table width="100%" cellspacing="0" cellpadding="10" style="border-collapse:collapse;background:#fff"><thead style="background:#f3f4f6"><tr><th align="left">Product/service</th><th align="left">Description</th><th>Qty</th><th align="right">Unit price</th><th>Tax</th><th align="right">Tax amount</th><th align="right">Amount</th></tr></thead><tbody>${rows}</tbody></table><p style="text-align:right">Subtotal: ${money.format(Number(invoice.subtotal))}<br>Tax: ${money.format(Number(invoice.taxTotal))}<br>Shipping: ${money.format(Number(invoice.shippingAmount))}</p><p style="text-align:right;font-size:18px"><strong>Total: ${money.format(Number(invoice.total))}</strong></p><p>${escapeHtml(invoice.notes || 'Thank you for your business.')}</p><hr style="margin:32px 0;border:0;border-top:1px solid #ddd"><h2>Customer statement</h2><p>Account activity and outstanding balances for ${escapeHtml(invoice.customer.displayName)}.</p><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Invoice</th><th align="left">Date</th><th align="left">Due</th><th align="left">Status</th><th align="right">Total</th><th align="right">Paid</th><th align="right">Credits</th><th align="right">Balance</th></tr></thead><tbody>${statementRows}</tbody></table></div><p style="text-align:right;font-size:18px"><strong>Outstanding balance: ${money.format(Number(outstanding))}</strong></p><h3>Payments received</h3><div style="overflow-x:auto"><table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse"><thead style="background:#f3f4f6"><tr><th align="left">Date</th><th align="left">Reference</th><th align="left">Invoice number</th><th align="left">Method</th><th align="right">Amount</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="5">No payments recorded.</td></tr>'}</tbody></table></div></main>`,
       });
     } catch (error) {
       this.logger.error(
