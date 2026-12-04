@@ -12,7 +12,10 @@ import { WorkflowService } from '../workflow/workflow.service.ts';
 import { MailService } from '../mail/mail.service.ts';
 import { assertBranch } from '../../common/branch-scope.ts';
 import { assertMakerChecker } from '../../common/approval-separation.ts';
-import { postAutomaticJournal, reverseAutomaticJournal } from '../../common/automatic-accounting.ts';
+import {
+  postAutomaticJournal,
+  reverseAutomaticJournal,
+} from '../../common/automatic-accounting.ts';
 import {
   customerCreditExposure,
   lockCustomerCredit,
@@ -37,12 +40,21 @@ export class InvoiceDeliveryException extends ServiceUnavailableException {
 @Injectable()
 export class InvoicesService {
   private readonly logger = new Logger(InvoicesService.name);
-  private withOrganizationLogo<T extends { organization: { onboardingData?: unknown } }>(invoice: T) {
+  private withOrganizationLogo<T extends { organization: { onboardingData?: unknown } }>(
+    invoice: T,
+  ) {
     const root = this.asObject(invoice.organization.onboardingData);
     const admin = this.asObject(root.admin);
     const profile = this.asObject(admin.profile);
-    const { onboardingData: _onboardingData, ...organization } = invoice.organization;
-    return { ...invoice, organization: { ...organization, logoUrl: typeof profile.logoUrl === 'string' ? profile.logoUrl : undefined } };
+    const organization = { ...invoice.organization };
+    delete organization.onboardingData;
+    return {
+      ...invoice,
+      organization: {
+        ...organization,
+        logoUrl: typeof profile.logoUrl === 'string' ? profile.logoUrl : undefined,
+      },
+    };
   }
 
   private asObject(value: unknown): Record<string, unknown> {
@@ -283,13 +295,27 @@ export class InvoicesService {
     }
     return invoice;
   }
-  async void(organizationId: string, id: string, actor: { id: string; role: string }, reason: string) {
-    const explanation = reason.trim();
+  async void(
+    organizationId: string,
+    id: string,
+    actor: { id: string; role: string },
+    reason: string,
+  ) {
+    const explanation = typeof reason === 'string' ? reason.trim() : '';
     if (!explanation) throw new BadRequestException('A reason is required to void an invoice');
     return this.prisma.$transaction(async (tx) => {
+      const initial = await tx.invoice.findFirst({
+        where: { id, organizationId },
+        select: { customerId: true },
+      });
+      if (!initial) throw new NotFoundException('Invoice not found');
+      await lockCustomerCredit(tx, organizationId, initial.customerId);
       const invoice = await tx.invoice.findFirst({
         where: { id, organizationId },
-        include: { payments: { select: { id: true } }, creditNotes: { where: { isVoid: false }, select: { id: true } } },
+        include: {
+          payments: { select: { id: true } },
+          creditNotes: { where: { isVoid: false }, select: { id: true } },
+        },
       });
       if (!invoice) throw new NotFoundException('Invoice not found');
       if (invoice.status === 'VOID') throw new BadRequestException('Invoice is already void');
@@ -300,16 +326,56 @@ export class InvoicesService {
       if (!['DRAFT', 'SENT', 'OVERDUE'].includes(invoice.status))
         throw new BadRequestException('This invoice cannot be voided in its current status');
       if (invoice.status !== 'DRAFT') {
-        await reverseAutomaticJournal(tx, {
-          organizationId,
-          number: `AUTO-INVOICE-${invoice.id}`,
-          reversalNumber: `AUTO-REV-INVOICE-${invoice.id}`,
-          journalDate: new Date(),
-          description: `Void invoice ${invoice.number}: ${explanation}`,
+        const journalNumber = `AUTO-INVOICE-${invoice.id}`;
+        const reversalNumber = `AUTO-REV-INVOICE-${invoice.id}`;
+        const journal = await tx.journal.findFirst({
+          where: { organizationId, number: journalNumber },
         });
+        if (!journal)
+          throw new BadRequestException(
+            'The invoice accounting entry is missing; contact an administrator before voiding it',
+          );
+        if (journal.status === 'POSTED') {
+          const reversal = await reverseAutomaticJournal(tx, {
+            organizationId,
+            number: journalNumber,
+            reversalNumber,
+            journalDate: new Date(),
+            description: `Void invoice ${invoice.number}: ${explanation}`,
+          });
+          if (!reversal || reversal.reversedJournalId !== journal.id)
+            throw new BadRequestException(
+              'The invoice accounting entry could not be reversed; contact an administrator',
+            );
+          await tx.journal.updateMany({
+            where: { id: journal.id, status: 'POSTED' },
+            data: { status: 'REVERSED' },
+          });
+        } else if (journal.status === 'REVERSED') {
+          const reversal = await tx.journal.findFirst({
+            where: { organizationId, reversedJournalId: journal.id, status: 'POSTED' },
+          });
+          if (!reversal)
+            throw new BadRequestException(
+              'The invoice accounting entry is marked reversed without a reversal record; contact an administrator',
+            );
+        } else {
+          throw new BadRequestException(
+            'The invoice accounting entry is not posted; contact an administrator before voiding it',
+          );
+        }
       }
       const updated = await tx.invoice.update({ where: { id }, data: { status: 'VOID' } });
-      await tx.auditLog.create({ data: { organizationId, actorId: actor.id, action: 'INVOICE_VOIDED', entityType: 'Invoice', entityId: id, metadata: { number: invoice.number, reason: explanation } } });
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          actorId: actor.id,
+          action: 'INVOICE_VOIDED',
+          entityType: 'Invoice',
+          entityId: id,
+          metadata: { number: invoice.number, reason: explanation },
+        },
+      });
       return { ...updated, voided: true };
     });
   }
@@ -336,6 +402,8 @@ export class InvoicesService {
           include: { customer: true, items: true, organization: true },
         });
         if (!current) throw new NotFoundException('Invoice not found');
+        if (current.status === 'VOID')
+          throw new BadRequestException('A void invoice cannot be sent');
         if (current.status !== 'DRAFT') return current;
         const baseCurrency = (
           await tx.organization.findUniqueOrThrow({
@@ -400,12 +468,17 @@ export class InvoicesService {
         return { ...current, ...sent, status: 'SENT' as const };
       });
     }
+    if (invoice.status === 'VOID') throw new BadRequestException('A void invoice cannot be sent');
     const money = new Intl.NumberFormat('en-NG', { style: 'currency', currency: invoice.currency });
     const organizationRoot = this.asObject(invoice.organization.onboardingData);
     const organizationAdmin = this.asObject(organizationRoot.admin);
     const organizationProfile = this.asObject(organizationAdmin.profile);
-    const logoUrl = typeof organizationProfile.logoUrl === 'string' ? organizationProfile.logoUrl : '';
-    const logoHtml = logoUrl ? `<img src="${escapeHtml(logoUrl)}" alt="" style="display:block;max-width:180px;max-height:80px;object-fit:contain;margin-bottom:20px">` : '';    const rows = invoice.items
+    const logoUrl =
+      typeof organizationProfile.logoUrl === 'string' ? organizationProfile.logoUrl : '';
+    const logoHtml = logoUrl
+      ? `<img src="${escapeHtml(logoUrl)}" alt="" style="display:block;max-width:180px;max-height:80px;object-fit:contain;margin-bottom:20px">`
+      : '';
+    const rows = invoice.items
       .map(
         (item) =>
           `<tr><td>${escapeHtml(item.name)}</td><td>${escapeHtml(item.description)}</td><td align="center">${item.quantity.toString()}</td><td align="right">${money.format(Number(item.unitPrice))}</td><td>${escapeHtml(item.taxName)} (${Number(item.taxRate)}%)</td><td align="right">${money.format(Number(item.taxAmount))}</td><td align="right">${money.format(Number(item.lineTotal))}</td></tr>`,

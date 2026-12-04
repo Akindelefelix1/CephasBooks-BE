@@ -3,6 +3,102 @@ import { jest } from '@jest/globals';
 import { InvoiceDeliveryException, InvoicesService } from './invoices.service.ts';
 
 describe('InvoicesService', () => {
+  it('reverses a sent invoice journal and audits the void while holding the customer lock', async () => {
+    const invoice = {
+      id: 'invoice-a',
+      customerId: 'customer-a',
+      number: 'INV-00001',
+      status: 'SENT',
+      paidAmount: new Prisma.Decimal(0),
+      creditedAmount: new Prisma.Decimal(0),
+      payments: [],
+      creditNotes: [],
+    };
+    const journal = {
+      id: 'journal-a',
+      status: 'POSTED',
+      lines: [{ accountId: 'account-a', debit: 10, credit: 0 }],
+      total: new Prisma.Decimal(10),
+    };
+    const reversal = { id: 'reversal-a', reversedJournalId: journal.id };
+    const findInvoice = jest
+      .fn()
+      .mockResolvedValueOnce({ customerId: invoice.customerId })
+      .mockResolvedValueOnce(invoice);
+    const findJournal = jest
+      .fn()
+      .mockResolvedValueOnce(journal)
+      .mockResolvedValueOnce(journal)
+      .mockResolvedValueOnce(null);
+    const createJournal = jest.fn().mockResolvedValue(reversal);
+    const updateInvoice = jest.fn().mockResolvedValue({ ...invoice, status: 'VOID' });
+    const updateJournal = jest.fn().mockResolvedValue({ ...journal, status: 'REVERSED' });
+    const updateJournalMany = jest.fn().mockResolvedValue({ count: 0 });
+    const createAuditLog = jest.fn().mockResolvedValue({});
+    const executeRaw = jest.fn().mockResolvedValue(1);
+    const transaction = {
+      $executeRaw: executeRaw,
+      invoice: { findFirst: findInvoice, update: updateInvoice },
+      journal: {
+        findFirst: findJournal,
+        create: createJournal,
+        update: updateJournal,
+        updateMany: updateJournalMany,
+      },
+      auditLog: { create: createAuditLog },
+    };
+    const service = new InvoicesService({
+      $transaction: jest.fn().mockImplementation((operation) => operation(transaction)),
+    } as never);
+
+    await expect(
+      service.void('org-a', invoice.id, { id: 'actor-a', role: 'OWNER' }, 'Entered in error'),
+    ).resolves.toMatchObject({ status: 'VOID', voided: true });
+
+    expect(executeRaw).toHaveBeenCalledTimes(1);
+    expect(createJournal.mock.calls[0]?.[0]).toHaveProperty(
+      'data.number',
+      `AUTO-REV-INVOICE-${invoice.id}`,
+    );
+    expect(createJournal.mock.calls[0]?.[0]).toHaveProperty('data.reversedJournalId', journal.id);
+    expect(updateJournal).toHaveBeenCalledWith({
+      where: { id: journal.id },
+      data: { status: 'REVERSED' },
+    });
+    expect(updateJournalMany).toHaveBeenCalled();
+    expect(createAuditLog.mock.calls[0]?.[0]).toHaveProperty('data.action', 'INVOICE_VOIDED');
+    expect(createAuditLog.mock.calls[0]?.[0]).toHaveProperty('data.entityId', invoice.id);
+  });
+
+  it('rejects invoice voiding while a payment remains recorded', async () => {
+    const findFirst = jest
+      .fn()
+      .mockResolvedValueOnce({ customerId: 'customer-a' })
+      .mockResolvedValueOnce({
+        id: 'invoice-a',
+        status: 'SENT',
+        paidAmount: new Prisma.Decimal(10),
+        creditedAmount: new Prisma.Decimal(0),
+        payments: [{ id: 'payment-a' }],
+        creditNotes: [],
+      });
+    const updateInvoice = jest.fn();
+    const transaction = {
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      invoice: { findFirst, update: updateInvoice },
+      journal: { findFirst: jest.fn() },
+      auditLog: { create: jest.fn() },
+    };
+    const service = new InvoicesService({
+      $transaction: jest.fn().mockImplementation((operation) => operation(transaction)),
+    } as never);
+
+    await expect(
+      service.void('org-a', 'invoice-a', { id: 'actor-a', role: 'OWNER' }, 'Entered in error'),
+    ).rejects.toThrow('Reverse or refund all payments');
+    expect(updateInvoice).not.toHaveBeenCalled();
+  });
+
   it('derives and stores a term for legacy clients that only send a due date', async () => {
     const create = jest.fn().mockImplementation((request) => Promise.resolve(request.data));
     const service = new InvoicesService({
