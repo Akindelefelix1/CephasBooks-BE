@@ -398,7 +398,11 @@ describe('InvoicesService', () => {
       notes: null,
       shippingAddress: null,
       customerId: 'customer-a',
-      customer: { displayName: 'Customer', email: 'customer@example.com', creditLimit: new Prisma.Decimal(0) },
+      customer: {
+        displayName: 'Customer',
+        email: 'customer@example.com',
+        creditLimit: new Prisma.Decimal(0),
+      },
       organization: { name: 'Example Books', onboardingData: {} },
       items: [],
     };
@@ -426,8 +430,13 @@ describe('InvoicesService', () => {
       { send: sendEmail } as never,
     );
 
-    await expect(service.send('org-a', draft.id, { id: 'creator', role: 'OWNER' })).resolves.toEqual({ sent: true });
-    expect(tx.invoice.update).toHaveBeenCalledWith({ where: { id: draft.id }, data: { status: 'SENT' } });
+    await expect(
+      service.send('org-a', draft.id, { id: 'creator', role: 'OWNER' }),
+    ).resolves.toEqual({ sent: true });
+    expect(tx.invoice.update).toHaveBeenCalledWith({
+      where: { id: draft.id },
+      data: { status: 'SENT' },
+    });
     expect(sendEmail).toHaveBeenCalledTimes(1);
   });
   it('surfaces provider errors as retryable invoice delivery failures', async () => {

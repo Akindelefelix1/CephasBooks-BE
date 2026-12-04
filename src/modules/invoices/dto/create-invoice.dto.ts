@@ -43,7 +43,14 @@ export class CreateInvoiceDto {
   @IsOptional()
   @IsBoolean()
   sendEmail?: boolean;
-  @ApiPropertyOptional({ deprecated: true, description: 'Legacy compatibility field. Invoice delivery is not restricted by customer credit limits and this value is ignored.' }) @IsOptional() @IsBoolean() creditLimitOverride?: boolean;
+  @ApiPropertyOptional({
+    deprecated: true,
+    description:
+      'Legacy compatibility field. Invoice delivery is not restricted by customer credit limits and this value is ignored.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  creditLimitOverride?: boolean;
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
@@ -90,7 +97,14 @@ export class CreateInvoiceDto {
 }
 
 export class SendInvoiceDto {
-  @ApiPropertyOptional({ deprecated: true, description: 'Legacy compatibility field. Invoice delivery is not restricted by customer credit limits and this value is ignored.' }) @IsOptional() @IsBoolean() creditLimitOverride?: boolean;
+  @ApiPropertyOptional({
+    deprecated: true,
+    description:
+      'Legacy compatibility field. Invoice delivery is not restricted by customer credit limits and this value is ignored.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  creditLimitOverride?: boolean;
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
