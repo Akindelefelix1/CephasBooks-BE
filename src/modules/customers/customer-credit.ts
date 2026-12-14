@@ -83,29 +83,22 @@ export async function customerCreditExposure(
 }
 
 export function requireCreditOverride(
-  actor: { role: string; customRoleId?: string; permissions?: string[] },
+  actor: { role: string },
   requested: boolean | undefined,
   reason: string | undefined,
 ) {
   if (!requested) throw new BadRequestException('Customer credit limit would be exceeded');
-  const authorized = (!actor.customRoleId && ['OWNER', 'ADMIN', 'APPROVER'].includes(actor.role)) ||
-    actor.permissions?.includes('credit.limit.approve') === true;
+  const authorized = ['OWNER', 'ADMIN', 'APPROVER'].includes(actor.role);
   if (!authorized) throw new ForbiddenException('You are not authorized to approve a credit limit exception');
   if (!reason?.trim()) throw new BadRequestException('An approval reason is required for a credit limit exception');
 }
 
-export function requireInitialCreditLimitPermission(actor: { role: string; customRoleId?: string; permissions?: string[] }) {
-  if (
-    (actor.customRoleId || !['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(actor.role)) &&
-    actor.permissions?.includes('credit.limit.create') !== true
-  )
+export function requireInitialCreditLimitPermission(actor: { role: string }) {
+  if (!['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(actor.role))
     throw new ForbiddenException('You are not authorized to assign an initial customer credit limit');
 }
 
-export function requireCreditLimitAdjustmentPermission(actor: { role: string; customRoleId?: string; permissions?: string[] }) {
-  if (
-    (actor.customRoleId || !['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(actor.role)) &&
-    actor.permissions?.includes('credit.limit.adjust') !== true
-  )
+export function requireCreditLimitAdjustmentPermission(actor: { role: string }) {
+  if (!['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(actor.role))
     throw new ForbiddenException('You are not authorized to adjust customer credit limits');
 }

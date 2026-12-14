@@ -9,9 +9,6 @@ import {
   IsOptional,
   IsObject,
   IsString,
-  IsArray,
-  ArrayUnique,
-  IsUUID,
   IsNotEmpty,
   MaxLength,
 } from 'class-validator';
@@ -29,7 +26,6 @@ export class UpdateOrganizationSectionDto {
 export class InviteOrganizationUserDto {
   @IsEmail() email!: string;
   @IsEnum(Role) role!: Role;
-  @IsOptional() @IsUUID() customRoleId?: string;
   @IsString() @IsNotEmpty() @MaxLength(80) firstName!: string;
   @IsString() @IsNotEmpty() @MaxLength(80) lastName!: string;
   @IsOptional() @IsString() @MaxLength(40) phone?: string;
@@ -38,17 +34,9 @@ export class InviteOrganizationUserDto {
 
 export class UpdateOrganizationUserDto {
   @IsOptional() @IsEnum(Role) role?: Role;
-  @IsOptional() @IsUUID() customRoleId?: string;
   @IsOptional() @IsBoolean() isActive?: boolean;
   @IsOptional() @IsString() @MaxLength(80) firstName?: string;
   @IsOptional() @IsString() @MaxLength(80) lastName?: string;
   @IsOptional() @IsString() @MaxLength(40) phone?: string;
   @IsOptional() @IsString() @MaxLength(500) address?: string;
-}
-
-export class CustomRoleDto {
-  @IsString() @MaxLength(80) name!: string;
-  @IsOptional() @IsString() @MaxLength(500) description?: string;
-  @IsEnum(Role) baseRole!: Role;
-  @IsArray() @ArrayUnique() @IsString({ each: true }) permissions!: string[];
 }

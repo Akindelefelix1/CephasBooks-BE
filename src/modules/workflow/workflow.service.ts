@@ -320,21 +320,11 @@ export class WorkflowService {
   private async notificationScope(org: string, userId: string) {
     const membership = await this.db.membership.findUnique({
       where: { userId_organizationId: { userId, organizationId: org } },
-      select: { role: true, customRole: { select: { permissions: true } } },
+      select: { role: true },
     });
-    const permissions = Array.isArray(membership?.customRole?.permissions)
-      ? (membership.customRole.permissions as string[])
+    const allowedTypes = ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(membership?.role || '')
+      ? ['INVOICE', 'BILL']
       : [];
-    const allowedTypes: string[] = [];
-    if (
-      !membership?.customRole &&
-      ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(membership?.role || '')
-    )
-      allowedTypes.push('INVOICE', 'BILL');
-    else {
-      if (permissions.includes('sales.view')) allowedTypes.push('INVOICE');
-      if (permissions.includes('purchases.view')) allowedTypes.push('BILL');
-    }
     return {
       OR: [
         { recipientId: null },

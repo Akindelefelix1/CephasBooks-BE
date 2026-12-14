@@ -22,19 +22,16 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       where: {
         userId_organizationId: { userId: payload.sub, organizationId: payload.organizationId },
       },
-      include: { user: true, customRole: true },
+      include: { user: true },
     });
     if (!membership?.user.isActive) throw new UnauthorizedException();
     return {
       ...payload,
       email: membership.user.email,
       role: membership.role,
-      customRoleId: membership.customRoleId ?? undefined,
-      permissions: membership.customRole
-        ? (membership.customRole.permissions as string[])
-        : SYSTEM_ROLE_PERMISSIONS[membership.role]
-          ? [...SYSTEM_ROLE_PERMISSIONS[membership.role]!]
-          : undefined,
+      permissions: SYSTEM_ROLE_PERMISSIONS[membership.role]
+        ? [...SYSTEM_ROLE_PERMISSIONS[membership.role]!]
+        : undefined,
     };
   }
 }

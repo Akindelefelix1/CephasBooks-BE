@@ -19,17 +19,17 @@ export class RolesGuard implements CanActivate {
     const user = request.user;
     const role = user.role as Role;
     const managerRole = MANAGER_ROLES.has(role);
-    if (!user.customRoleId && !managerRole) return !roles?.length || roles.includes(role);
+    if (!managerRole) return !roles?.length || roles.includes(role);
     if (/\/workflow\/approval-policies(?:\/|\?|$)/.test(request.url))
-      return !user.customRoleId && (role === Role.OWNER || role === Role.ADMIN);
+      return role === Role.OWNER || role === Role.ADMIN;
     if (
       request.method === 'DELETE' &&
       /\/insights\/(?:saved-reports|workbooks)\/[^/?]+(?:\?|$)/.test(request.url)
     )
-      return !user.customRoleId && (role === Role.OWNER || role === Role.ADMIN);
+      return role === Role.OWNER || role === Role.ADMIN;
     if (roles?.length === 1 && roles[0] === Role.OWNER)
-      return role === Role.OWNER && !user.customRoleId;
-    if (!user.customRoleId && roles?.includes(role)) return true;
+      return role === Role.OWNER;
+    if (roles?.includes(role)) return true;
     // POS sales need a read-only catalogue and warehouse list to select stock.
     // This does not grant access to inventory mutations or expose inventory UI.
     if (
@@ -55,7 +55,7 @@ export class RolesGuard implements CanActivate {
     // Branch configuration uses members and roles for manager assignment.
     if (
       request.method === 'GET' &&
-      /\/organizations\/current\/(users|roles)(?:\/|\?|$)/.test(request.url) &&
+      /\/organizations\/current\/users(?:\/|\?|$)/.test(request.url) &&
       user.permissions?.includes('settings.manage')
     )
       return true;
@@ -119,7 +119,7 @@ export class RolesGuard implements CanActivate {
     if (/\/insights(?:\/|\?|$)/.test(url))
       return method === 'GET' ? 'reports.view' : 'reports.manage';
     if (/\/workflow\/approvals(?:\/|\?|$)/.test(url)) return 'approvals.review';
-    if (/\/organizations\/current\/(users|roles)(?:\/|\?|$)/.test(url)) return `users.${action}`;
+    if (/\/organizations\/current\/users(?:\/|\?|$)/.test(url)) return `users.${action}`;
     if (/\/organizations\/current\/audit-logs(?:\/|\?|$)/.test(url)) return 'users.view';
     // Every authenticated member needs the completed/onboarding state after
     // login. Mutating onboarding routes remain protected by their @Roles

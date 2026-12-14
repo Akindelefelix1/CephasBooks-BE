@@ -18,14 +18,13 @@ import { InsightsService } from '../insights/insights.service.ts';
 import { OrganizationsService } from '../organizations/organizations.service.ts';
 
 // Existing built-in roles may read the platform's GET endpoints; explicit
-// controller role restrictions are enforced separately below. Custom roles
-// continue to use their exact permission list.
+// controller role restrictions are enforced separately below.
 const SYSTEM_ROLE_PERMISSIONS: Partial<Record<Role, string[]>> = {
   OWNER: ['*'], ADMIN: ['*'], ACCOUNTANT: ['*'], APPROVER: ['*'], MEMBER: ['*'], AUDITOR: ['*'],
 };
 
-export function isSystemOwnerOrAdmin(user: Pick<AuthUser, 'role' | 'customRoleId'>) {
-  return !user.customRoleId && (user.role === 'OWNER' || user.role === 'ADMIN');
+export function isSystemOwnerOrAdmin(user: Pick<AuthUser, 'role'>) {
+  return user.role === 'OWNER' || user.role === 'ADMIN';
 }
 
 async function fetchPages<T>(pageCount: number, fetchPage: (page: number) => Promise<T>): Promise<T[]> {
@@ -46,7 +45,7 @@ export class OfflineService {
 
   async snapshot(user: AuthUser) {
     const org = user.organizationId;
-    const permissions = user.customRoleId || MANAGER_ROLES.has(user.role as Role)
+    const permissions = MANAGER_ROLES.has(user.role as Role)
       ? user.permissions ?? []
       : SYSTEM_ROLE_PERMISSIONS[user.role as Role] ?? [];
     const can = (permission: string) =>
@@ -55,9 +54,7 @@ export class OfflineService {
       (permission === 'reports.view' &&
         (permissions.includes('reports.export') || permissions.includes('reports.manage')));
     const isPrivilegedSystemRole = isSystemOwnerOrAdmin(user);
-    const canReadDirectory = user.customRoleId
-      ? can('users.view')
-      : ['OWNER', 'ADMIN', 'AUDITOR'].includes(user.role);
+    const canReadDirectory = ['OWNER', 'ADMIN', 'AUDITOR'].includes(user.role);
     const resources: Record<string, unknown> = {};
     let activeLoads = 0;
     const waitingLoads: Array<() => void> = [];
@@ -111,7 +108,6 @@ export class OfflineService {
     resources['/auth/me'] = {
       ...profile,
       role: user.role,
-      customRoleId: user.customRoleId,
       permissions: user.permissions ?? [],
       organization: organization && {
         name: organization.name,
@@ -127,8 +123,7 @@ export class OfflineService {
     };
     await Promise.all([
       ...(canReadDirectory ? [
-        load('users.view', '/organizations/current/users', () => this.db.membership.findMany({ where: { organizationId: org }, include: { user: { select: { id: true, email: true, firstName: true, lastName: true, phone: true, address: true, isActive: true, verifiedAt: true, mustChangePassword: true } }, customRole: true }, orderBy: { createdAt: 'asc' } })),
-        load('users.view', '/organizations/current/roles', () => this.db.customRole.findMany({ where: { organizationId: org }, orderBy: { name: 'asc' } })),
+        load('users.view', '/organizations/current/users', () => this.db.membership.findMany({ where: { organizationId: org }, include: { user: { select: { id: true, email: true, firstName: true, lastName: true, phone: true, address: true, isActive: true, verifiedAt: true, mustChangePassword: true } } }, orderBy: { createdAt: 'asc' } })),
         load('users.view', '/organizations/current/audit-logs', () => this.db.auditLog.findMany({ where: { organizationId: org }, include: { actor: { select: { email: true, firstName: true, lastName: true } } }, orderBy: { createdAt: 'desc' }, take: 500 })),
       ] : []),
     ]);

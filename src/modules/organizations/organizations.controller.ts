@@ -16,7 +16,6 @@ import {
 } from './dto/onboarding.dto.ts';
 import {
   InviteOrganizationUserDto,
-  CustomRoleDto,
   UpdateOrganizationDto,
   UpdateOrganizationSectionDto,
   UpdateOrganizationUserDto,
@@ -91,32 +90,6 @@ export class OrganizationsController {
     @Param('id') id: string,
   ) {
     return this.organizations.deleteUser(user, id);
-  }
-
-  @Roles(Role.OWNER, Role.ADMIN, Role.AUDITOR) @Get('roles') roles(@CurrentUser() user: AuthUser) {
-    return this.organizations.roles(user.organizationId);
-  }
-
-  @Roles(Role.OWNER, Role.ADMIN) @Post('roles') createRole(
-    @CurrentUser() user: AuthUser,
-    @Body() dto: CustomRoleDto,
-  ) {
-    return this.organizations.createRole(user, dto);
-  }
-
-  @Roles(Role.OWNER, Role.ADMIN) @Patch('roles/:id') updateRole(
-    @CurrentUser() user: AuthUser,
-    @Param('id') id: string,
-    @Body() dto: CustomRoleDto,
-  ) {
-    return this.organizations.updateRole(user, id, dto);
-  }
-
-  @Roles(Role.OWNER, Role.ADMIN) @Delete('roles/:id') deleteRole(
-    @CurrentUser() user: AuthUser,
-    @Param('id') id: string,
-  ) {
-    return this.organizations.deleteRole(user, id);
   }
 
   @Roles(Role.OWNER, Role.ADMIN, Role.AUDITOR) @Get('audit-logs') auditLogs(

@@ -5,48 +5,20 @@ import {
   requireInitialCreditLimitPermission,
 } from './customer-credit.ts';
 
-describe('customer credit permissions', () => {
-  it('keeps initial limit assignment separate from later adjustments', () => {
-    expect(() => requireInitialCreditLimitPermission({
-      role: 'ACCOUNTANT',
-      customRoleId: 'custom-role',
-      permissions: ['credit.limit.adjust'],
-    })).toThrow(ForbiddenException);
-    expect(() => requireCreditLimitAdjustmentPermission({
-      role: 'ACCOUNTANT',
-      customRoleId: 'custom-role',
-      permissions: ['credit.limit.create'],
-    })).toThrow(ForbiddenException);
-    expect(() => requireInitialCreditLimitPermission({
-      role: 'MEMBER',
-      permissions: ['credit.limit.approve'],
-    })).toThrow(ForbiddenException);
-    expect(() => requireCreditLimitAdjustmentPermission({
-      role: 'MEMBER',
-      permissions: ['credit.limit.approve'],
-    })).toThrow(ForbiddenException);
-    expect(() => requireInitialCreditLimitPermission({
-      role: 'ACCOUNTANT',
-    })).not.toThrow();
-    expect(() => requireInitialCreditLimitPermission({
-      role: 'MEMBER',
-      permissions: ['credit.limit.create'],
-    })).not.toThrow();
-    expect(() => requireCreditLimitAdjustmentPermission({
-      role: 'MEMBER',
-      permissions: ['credit.limit.adjust'],
-    })).not.toThrow();
+describe('customer credit role access', () => {
+  it('allows initial credit limits and adjustments to finance roles', () => {
+    expect(() => requireInitialCreditLimitPermission({ role: 'ACCOUNTANT' })).not.toThrow();
+    expect(() => requireCreditLimitAdjustmentPermission({ role: 'ACCOUNTANT' })).not.toThrow();
+    expect(() => requireInitialCreditLimitPermission({ role: 'MEMBER' })).toThrow(ForbiddenException);
+    expect(() => requireCreditLimitAdjustmentPermission({ role: 'MEMBER' })).toThrow(ForbiddenException);
   });
 
-  it('does not treat credit-limit management as approval authority', () => {
-    expect(() => requireCreditOverride({
-      role: 'APPROVER',
-      customRoleId: 'custom-role',
-      permissions: ['credit.limit.create', 'credit.limit.adjust'],
-    }, true, 'Approved after review')).toThrow(ForbiddenException);
-    expect(() => requireCreditOverride({
-      role: 'MEMBER',
-      permissions: ['credit.limit.approve'],
-    }, true, 'Approved after review')).not.toThrow();
+  it('keeps credit-limit exceptions restricted to approvers and administrators', () => {
+    expect(() => requireCreditOverride({ role: 'ACCOUNTANT' }, true, 'Approved after review'))
+      .toThrow(ForbiddenException);
+    expect(() => requireCreditOverride({ role: 'MEMBER' }, true, 'Approved after review'))
+      .toThrow(ForbiddenException);
+    expect(() => requireCreditOverride({ role: 'APPROVER' }, true, 'Approved after review'))
+      .not.toThrow();
   });
 });

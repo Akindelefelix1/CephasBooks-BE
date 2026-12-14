@@ -56,7 +56,7 @@ export class TaxSetupDto {
 }
 
 export class TeamSetupDto {
-  @ApiPropertyOptional() @IsOptional() @IsEmail() @MaxLength(254) inviteEmail?: string;
-  @ApiPropertyOptional({ enum: Role }) @IsOptional() @IsEnum(Role) inviteRole?: Role;
+  @ApiPropertyOptional({ description: 'JSON array of email and built-in role assignments.' })
+  @IsOptional() @IsString() @MaxLength(6000) teamInvites?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(500) inviteMessage?: string;
 }

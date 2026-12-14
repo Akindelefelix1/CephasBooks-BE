@@ -6,7 +6,6 @@ export interface AuthUser {
   organizationId: string;
   role: string;
   permissions?: string[];
-  customRoleId?: string;
 }
 
 export const CurrentUser = createParamDecorator(

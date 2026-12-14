@@ -12,7 +12,6 @@ import { Prisma } from '@prisma/client';
 import type { AuthUser } from '../../common/decorators/current-user.decorator.ts';
 import type {
   InviteOrganizationUserDto,
-  CustomRoleDto,
   UpdateOrganizationDto,
   UpdateOrganizationUserDto,
 } from './dto/update-organization.dto.ts';
@@ -21,7 +20,6 @@ import { MailService } from '../mail/mail.service.ts';
 import * as argon2 from 'argon2';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { isISO4217CurrencyCode } from 'class-validator';
-import { ALL_ROLE_PERMISSIONS } from '../../common/role-permissions.ts';
 
 const STEP_ORDER = ['business', 'financial', 'structure', 'tax', 'team'] as const;
 type StepName = (typeof STEP_ORDER)[number];
@@ -299,8 +297,6 @@ export class OrganizationsService {
       select: {
         id: true,
         role: true,
-        customRoleId: true,
-        customRole: true,
         createdAt: true,
         user: {
           select: {
@@ -312,6 +308,7 @@ export class OrganizationsService {
             address: true,
             isActive: true,
             verifiedAt: true,
+            invitationAcceptedAt: true,
             mustChangePassword: true,
           },
         },
@@ -336,12 +333,6 @@ export class OrganizationsService {
       );
     if (existing && (!existing.verifiedAt || !existing.isActive))
       throw new BadRequestException('The user account must be verified and active first');
-    const customRole = dto.customRoleId
-      ? await this.prisma.customRole.findFirst({
-          where: { id: dto.customRoleId, organizationId: actor.organizationId },
-        })
-      : null;
-    if (dto.customRoleId && !customRole) throw new BadRequestException('Custom role not found');
     const temporaryPassword = existing ? null : this.temporaryPassword();
     const organization = await this.prisma.organization.findUniqueOrThrow({
       where: { id: actor.organizationId },
@@ -374,14 +365,11 @@ export class OrganizationsService {
         data: {
           userId: user.id,
           organizationId: actor.organizationId,
-          role: customRole?.baseRole ?? dto.role,
-          customRoleId: customRole?.id,
+          role: dto.role,
         },
         select: {
           id: true,
           role: true,
-          customRoleId: true,
-          customRole: true,
           createdAt: true,
           user: {
             select: {
@@ -393,6 +381,7 @@ export class OrganizationsService {
               address: true,
               isActive: true,
               verifiedAt: true,
+              invitationAcceptedAt: true,
               mustChangePassword: true,
             },
           },
@@ -462,7 +451,6 @@ export class OrganizationsService {
       throw new BadRequestException('Ownership cannot be assigned from user management');
     if (
       !dto.role &&
-      !dto.customRoleId &&
       typeof dto.isActive !== 'boolean' &&
       dto.firstName === undefined &&
       dto.lastName === undefined &&
@@ -482,19 +470,11 @@ export class OrganizationsService {
         );
     }
     return this.prisma.$transaction(async (tx) => {
-      let customRole = null;
-      if (dto.customRoleId) {
-        customRole = await tx.customRole.findFirst({
-          where: { id: dto.customRoleId, organizationId: actor.organizationId },
-        });
-        if (!customRole) throw new BadRequestException('Custom role not found');
-      }
-      if (dto.role || customRole)
+      if (dto.role)
         await tx.membership.update({
           where: { id },
           data: {
-            role: customRole?.baseRole ?? dto.role,
-            customRoleId: customRole?.id ?? (dto.role ? null : undefined),
+            role: dto.role,
           },
         });
       if (
@@ -517,7 +497,7 @@ export class OrganizationsService {
           where: { id: membership.userId },
           data: { isActive: dto.isActive },
         });
-      if (dto.isActive === false || dto.role || dto.customRoleId)
+      if (dto.isActive === false || dto.role)
         await tx.session.updateMany({
           where: { userId: membership.userId, revokedAt: null },
           data: { revokedAt: new Date() },
@@ -536,8 +516,6 @@ export class OrganizationsService {
         select: {
           id: true,
           role: true,
-          customRoleId: true,
-          customRole: true,
           createdAt: true,
           user: {
             select: {
@@ -591,109 +569,6 @@ export class OrganizationsService {
       }
     });
     return { deleted: true as const };
-  }
-
-  roles(organizationId: string) {
-    return this.prisma.customRole.findMany({
-      where: { organizationId },
-      include: { _count: { select: { memberships: true } } },
-      orderBy: { name: 'asc' },
-    });
-  }
-
-  async createRole(actor: AuthUser, dto: CustomRoleDto) {
-    this.validateRole(dto);
-    return this.prisma.$transaction(async (tx) => {
-      const created = await tx.customRole.create({
-        data: { ...dto, name: dto.name.trim(), organizationId: actor.organizationId },
-      });
-      await this.recordActivity(
-        tx,
-        actor,
-        'CUSTOM_ROLE_CREATED',
-        'CustomRole',
-        created.id,
-        'Access profile created',
-        `${created.name} was created with ${dto.permissions.length} permissions.`,
-      );
-      return created;
-    });
-  }
-
-  async updateRole(actor: AuthUser, id: string, dto: CustomRoleDto) {
-    this.validateRole(dto);
-    const role = await this.prisma.customRole.findFirst({
-      where: { id, organizationId: actor.organizationId },
-    });
-    if (!role) throw new NotFoundException('Custom role not found');
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.customRole.update({
-        where: { id },
-        data: { ...dto, name: dto.name.trim() },
-      });
-      if (role.baseRole !== dto.baseRole) {
-        const memberships = await tx.membership.findMany({
-          where: { customRoleId: id },
-          select: { userId: true },
-        });
-        await tx.membership.updateMany({
-          where: { customRoleId: id },
-          data: { role: dto.baseRole },
-        });
-        await tx.session.updateMany({
-          where: { userId: { in: memberships.map((item) => item.userId) }, revokedAt: null },
-          data: { revokedAt: new Date() },
-        });
-      }
-      await this.recordActivity(
-        tx,
-        actor,
-        'CUSTOM_ROLE_UPDATED',
-        'CustomRole',
-        updated.id,
-        'Access profile updated',
-        `${updated.name} permissions or access boundary were updated.`,
-      );
-      return updated;
-    });
-  }
-
-  async deleteRole(actor: AuthUser, id: string) {
-    const role = await this.prisma.customRole.findFirst({
-      where: { id, organizationId: actor.organizationId },
-      include: { _count: { select: { memberships: true } } },
-    });
-    if (!role) throw new NotFoundException('Custom role not found');
-    if (role._count.memberships > 0)
-      throw new ConflictException('Reassign users before deleting this role');
-    await this.prisma.$transaction(async (tx) => {
-      await tx.customRole.delete({ where: { id } });
-      await this.recordActivity(
-        tx,
-        actor,
-        'CUSTOM_ROLE_DELETED',
-        'CustomRole',
-        id,
-        'Access profile deleted',
-        `${role.name} was deleted.`,
-      );
-    });
-    return { deleted: true };
-  }
-
-  private validateRole(dto: CustomRoleDto) {
-    if (!dto.name.trim()) throw new BadRequestException('Role name is required');
-    if (dto.baseRole === 'OWNER')
-      throw new BadRequestException('Custom roles cannot grant owner access');
-    if (
-      dto.permissions.some(
-        (permission) =>
-          !ALL_ROLE_PERMISSIONS.includes(
-            permission as (typeof ALL_ROLE_PERMISSIONS)[number],
-          ),
-      )
-    )
-      throw new BadRequestException('Custom role contains an unsupported permission');
   }
 
   auditLogs(organizationId: string, search?: string) {

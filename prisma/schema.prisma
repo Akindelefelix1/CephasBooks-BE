@@ -224,6 +224,7 @@ model User {
   passwordChangedAt          DateTime?
   isActive                   Boolean                          @default(true)
   verifiedAt                 DateTime?
+  invitationAcceptedAt       DateTime?
   verificationCodeHash       String?
   verificationCodeExpiresAt  DateTime?
   verificationCodeSentAt     DateTime?
@@ -265,7 +266,6 @@ model Organization {
   deletionCodeAttempts      Int                              @default(0)
   memberships               Membership[]
   pushSubscriptions         PushSubscription[]
-  customRoles               CustomRole[]
   approvalPolicies          ApprovalPolicy[]
   customers                 Customer[]
   customerCreditAdjustments CustomerCreditLimitAdjustment[]
@@ -911,30 +911,11 @@ model Membership {
   userId         String       @db.Uuid
   organizationId String       @db.Uuid
   role           Role         @default(MEMBER)
-  customRoleId   String?      @db.Uuid
   createdAt      DateTime     @default(now())
   user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  customRole     CustomRole?  @relation(fields: [customRoleId], references: [id], onDelete: SetNull)
 
   @@unique([userId, organizationId])
-  @@index([organizationId])
-  @@index([customRoleId])
-}
-
-model CustomRole {
-  id             String       @id @default(uuid()) @db.Uuid
-  organizationId String       @db.Uuid
-  name           String
-  description    String?
-  baseRole       Role         @default(MEMBER)
-  permissions    Json         @default("[]")
-  createdAt      DateTime     @default(now())
-  updatedAt      DateTime     @updatedAt
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  memberships    Membership[]
-
-  @@unique([organizationId, name])
   @@index([organizationId])
 }
 

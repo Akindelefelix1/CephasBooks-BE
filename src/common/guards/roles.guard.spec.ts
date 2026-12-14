@@ -4,12 +4,12 @@ import { Role } from '@prisma/client';
 import { jest } from '@jest/globals';
 import { RolesGuard } from './roles.guard.ts';
 
-describe('RolesGuard custom permissions', () => {
+describe('RolesGuard built-in roles and permissions', () => {
   const context = (
     permissions: string[],
     method = 'POST',
     url = '/api/v1/sales/quotations',
-    role = Role.ACCOUNTANT,
+    role = Role.SALES_MANAGER,
   ) =>
     ({
       getHandler: () => undefined,
@@ -18,30 +18,32 @@ describe('RolesGuard custom permissions', () => {
         getRequest: () => ({
           method,
           url,
-          user: { role, customRoleId: 'role-a', permissions },
+          user: { role, permissions },
         }),
       }),
     }) as unknown as ExecutionContext;
 
-  it('allows a custom role when its base role and granular permission both allow access', () => {
+  it('allows a built-in role listed by the route', () => {
     const reflector = { getAllAndOverride: jest.fn().mockReturnValue([Role.ACCOUNTANT]) };
     expect(
-      new RolesGuard(reflector as unknown as Reflector).canActivate(context(['sales.manage'])),
+      new RolesGuard(reflector as unknown as Reflector).canActivate(context([], 'POST', '/api/v1/sales/quotations', Role.ACCOUNTANT)),
     ).toBe(true);
   });
 
-  it('denies a custom role when the granular permission is missing', () => {
+  it('denies a built-in role that is not listed by the route', () => {
     const reflector = { getAllAndOverride: jest.fn().mockReturnValue([Role.ACCOUNTANT]) };
     expect(
-      new RolesGuard(reflector as unknown as Reflector).canActivate(context(['sales.view'])),
+      new RolesGuard(reflector as unknown as Reflector).canActivate(
+        context([], 'POST', '/api/v1/sales/quotations', Role.MEMBER),
+      ),
     ).toBe(false);
   });
 
-  it('enforces custom permissions without a system-role decorator', () => {
+  it('uses built-in manager permissions when no role decorator is present', () => {
     const reflector = { getAllAndOverride: jest.fn().mockReturnValue(undefined) };
     const guard = new RolesGuard(reflector as unknown as Reflector);
-    expect(guard.canActivate(context(['sales.view'], 'GET'))).toBe(true);
-    expect(guard.canActivate(context([], 'GET'))).toBe(false);
+    expect(guard.canActivate(context(['sales.view'], 'GET', '/api/v1/sales/summary', Role.SALES_MANAGER))).toBe(true);
+    expect(guard.canActivate(context([], 'GET', '/api/v1/sales/summary', Role.FINANCE_MANAGER))).toBe(false);
   });
 
   it('allows staff to read onboarding completion state after login', () => {
@@ -84,22 +86,22 @@ describe('RolesGuard custom permissions', () => {
 
     expect(
       guard.canActivate(
-        context(['sales.view'], 'GET', '/api/v1/operations/tax-rates?asOf=2026-01-01', Role.MEMBER),
+        context(['sales.view'], 'GET', '/api/v1/operations/tax-rates?asOf=2026-01-01', Role.SALES_MANAGER),
       ),
     ).toBe(true);
     expect(
       guard.canActivate(
-        context(['inventory.manage'], 'PATCH', '/api/v1/operations/tax-rates/rate-id', Role.MEMBER),
+        context(['inventory.manage'], 'PATCH', '/api/v1/operations/tax-rates/rate-id', Role.SALES_MANAGER),
       ),
     ).toBe(false);
     expect(
       guard.canActivate(
-        context(['tax.manage'], 'PATCH', '/api/v1/operations/tax-rates/rate-id', Role.MEMBER),
+        context(['tax.manage'], 'PATCH', '/api/v1/operations/tax-rates/rate-id', Role.ADMIN),
       ),
     ).toBe(true);
   });
 
-  it('lets a custom manage permission override its base role on mapped modules', () => {
+  it('lets a built-in manager permission authorize mapped modules', () => {
     const reflector = {
       getAllAndOverride: jest
         .fn()
@@ -109,7 +111,7 @@ describe('RolesGuard custom permissions', () => {
 
     expect(
       guard.canActivate(
-        context(['sales.manage'], 'POST', '/api/v1/sales/quotations', Role.MEMBER),
+        context(['sales.manage'], 'POST', '/api/v1/sales/quotations', Role.SALES_MANAGER),
       ),
     ).toBe(true);
   });
@@ -128,7 +130,7 @@ describe('RolesGuard custom permissions', () => {
           ['inventory.view', 'inventory.manage'],
           'POST',
           '/api/v1/operations/product-categories',
-          Role.MEMBER,
+          Role.INVENTORY_MANAGER,
         ),
       ),
     ).toBe(true);
@@ -138,7 +140,7 @@ describe('RolesGuard custom permissions', () => {
           ['inventory.view', 'inventory.manage'],
           'POST',
           '/api/v1/operations/products',
-          Role.MEMBER,
+          Role.INVENTORY_MANAGER,
         ),
       ),
     ).toBe(true);
@@ -154,7 +156,7 @@ describe('RolesGuard custom permissions', () => {
 
     expect(
       guard.canActivate(
-        context(['inventory.view'], 'POST', '/api/v1/operations/products', Role.MEMBER),
+        context(['inventory.view'], 'POST', '/api/v1/operations/products', Role.INVENTORY_MANAGER),
       ),
     ).toBe(false);
   });
@@ -176,7 +178,7 @@ describe('RolesGuard custom permissions', () => {
 
     expect(
       guard.canActivate(
-        context(['purchases.manage'], 'GET', '/api/v1/banking/accounts', Role.MEMBER),
+        context(['purchases.manage'], 'GET', '/api/v1/banking/accounts', Role.FINANCE_MANAGER),
       ),
     ).toBe(true);
   });
@@ -189,7 +191,7 @@ describe('RolesGuard custom permissions', () => {
 
     expect(
       guard.canActivate(
-        context(['users.view'], 'GET', '/api/v1/organizations/current/audit-logs', Role.MEMBER),
+        context(['users.view'], 'GET', '/api/v1/organizations/current/audit-logs', Role.AUDITOR),
       ),
     ).toBe(true);
   });
@@ -202,7 +204,7 @@ describe('RolesGuard custom permissions', () => {
 
     expect(
       guard.canActivate(
-        context(['settings.manage'], 'GET', '/api/v1/organizations/current/users', Role.MEMBER),
+        context(['settings.manage'], 'GET', '/api/v1/organizations/current/users', Role.ADMIN),
       ),
     ).toBe(true);
   });
@@ -255,7 +257,7 @@ describe('RolesGuard custom permissions', () => {
     expect(guard.canActivate(context)).toBe(false);
   });
 
-  it('reserves self-approval policy administration for system owners and admins', () => {
+  it('allows built-in admins to manage self-approval policies', () => {
     const reflector = {
       getAllAndOverride: jest.fn().mockReturnValue([Role.OWNER, Role.ADMIN]),
     };
@@ -268,14 +270,13 @@ describe('RolesGuard custom permissions', () => {
           url: '/api/v1/workflow/approval-policies',
           user: {
             role: Role.ADMIN,
-            customRoleId: 'custom-admin-based-role',
             permissions: ['settings.manage'],
           },
         }),
       }),
     } as unknown as ExecutionContext;
 
-    expect(new RolesGuard(reflector as unknown as Reflector).canActivate(context)).toBe(false);
+    expect(new RolesGuard(reflector as unknown as Reflector).canActivate(context)).toBe(true);
   });
 
   it('separates report export from report management and lets viewers query AI', () => {

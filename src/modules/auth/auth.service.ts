@@ -134,16 +134,21 @@ export class AuthService {
     // Receiving and using an invitation's temporary password proves access to the
     // invited mailbox. This also repairs invitees created before invitations were
     // stored as verified accounts.
-    if (!user.verifiedAt) {
+    if (!user.verifiedAt || (user.mustChangePassword && !user.invitationAcceptedAt)) {
       await this.prisma.user.update({
         where: { id: user.id },
-        data: { verifiedAt: new Date() },
+        data: {
+          ...(!user.verifiedAt ? { verifiedAt: new Date() } : {}),
+          ...(user.mustChangePassword && !user.invitationAcceptedAt
+            ? { invitationAcceptedAt: new Date() }
+            : {}),
+        },
       });
     }
     return this.issueTokens(user.id, user.email, membership.organizationId, membership.role);
   }
 
-  async getProfile(userId: string, organizationId: string, role: string, customRoleId?: string, permissions: string[] = []) {
+  async getProfile(userId: string, organizationId: string, role: string, permissions: string[] = []) {
     const [user, organization] = await Promise.all([
       this.prisma.user.findUniqueOrThrow({
         where: { id: userId },
@@ -154,10 +159,10 @@ export class AuthService {
         select: { name: true, baseCurrency: true, countryCode: true },
       }),
     ]);
-    return { ...user, role, customRoleId, permissions, organization };
+    return { ...user, role, permissions, organization };
   }
 
-  async updateProfile(userId: string, organizationId: string, role: string, dto: UpdateProfileDto, customRoleId?: string, permissions: string[] = []) {
+  async updateProfile(userId: string, organizationId: string, role: string, dto: UpdateProfileDto, permissions: string[] = []) {
     const profile = await this.prisma.user.update({
       where: { id: userId },
       data: {
@@ -180,7 +185,7 @@ export class AuthService {
       where: { id: organizationId },
       select: { name: true, baseCurrency: true, countryCode: true },
     });
-    return { ...profile, role, customRoleId, permissions, organization };
+    return { ...profile, role, permissions, organization };
   }
 
   async changePassword(userId: string, dto: ChangePasswordDto) {

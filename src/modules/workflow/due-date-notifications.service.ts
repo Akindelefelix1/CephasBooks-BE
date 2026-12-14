@@ -100,18 +100,13 @@ export class DueDateNotificationsService implements OnModuleInit, OnModuleDestro
           userId: true,
           role: true,
           user: { select: { email: true } },
-          customRole: { select: { permissions: true } },
         },
       });
       const receivableUsers = members.filter(
-        (m) =>
-          (!m.customRole && ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(m.role)) ||
-          this.hasPermission(m.customRole?.permissions, 'sales.view'),
+        (m) => ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(m.role),
       );
       const payableUsers = members.filter(
-        (m) =>
-          (!m.customRole && ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(m.role)) ||
-          this.hasPermission(m.customRole?.permissions, 'purchases.view'),
+        (m) => ['OWNER', 'ADMIN', 'ACCOUNTANT'].includes(m.role),
       );
       if (!receivableUsers.length && !payableUsers.length) continue;
 
@@ -342,9 +337,6 @@ export class DueDateNotificationsService implements OnModuleInit, OnModuleDestro
     });
   }
 
-  private hasPermission(value: unknown, permission: string) {
-    return Array.isArray(value) && value.includes(permission);
-  }
   private localDate(timezone: string): string {
     try {
       const parts = new Intl.DateTimeFormat('en-CA', {
