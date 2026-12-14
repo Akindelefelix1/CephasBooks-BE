@@ -1,4 +1,4 @@
-﻿-- Fold organization-specific access profiles into the existing system-role model.
+-- Fold organization-specific access profiles into the existing system-role model.
 -- Revoke affected sessions so their next login receives permissions for the mapped role.
 UPDATE "Session"
 SET "revokedAt" = CURRENT_TIMESTAMP
