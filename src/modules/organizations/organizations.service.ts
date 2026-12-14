@@ -191,6 +191,51 @@ export class OrganizationsService {
       },
     });
     const root = this.asObject(organization.onboardingData);
+    const adminSettings = this.asObject(root.admin as Prisma.JsonValue);
+    const branchSettings = this.asObject(adminSettings.branches as Prisma.JsonValue);
+    const savedBranchItems = Array.isArray(branchSettings.items)
+      ? branchSettings.items.map((item) => this.asObject(item as Prisma.JsonValue))
+      : [];
+    const savedBranchIds = new Set(savedBranchItems.map((item) => item.id).filter((id): id is string => typeof id === 'string'));
+    const savedBranchKeys = new Set(savedBranchItems.map((item) =>
+      `${String(item.name ?? '').trim().toLowerCase()}\u0000${String(item.address ?? '').trim().toLowerCase()}`,
+    ));
+    // Surface operational branches created before settings synchronization existed.
+    // This is a read-only projection; the next branch settings save persists it.
+    const operationalBranches = await this.prisma.branch.findMany({
+      where: { organizationId },
+      select: { id: true, name: true, address: true, manager: true, isActive: true },
+      orderBy: { name: 'asc' },
+    });
+    const operationalById = new Map(operationalBranches.map((branch) => [branch.id, branch]));
+    const operationalByKey = new Map(operationalBranches.map((branch) => [
+      `${branch.name.trim().toLowerCase()}\u0000${(branch.address ?? '').trim().toLowerCase()}`,
+      branch,
+    ]));
+    const enrichedSavedBranches = savedBranchItems.map((item) => {
+      if (Object.prototype.hasOwnProperty.call(item, 'stockManager')) return item;
+      const key = `${String(item.name ?? '').trim().toLowerCase()}\u0000${String(item.address ?? '').trim().toLowerCase()}`;
+      const operational = typeof item.id === 'string' ? operationalById.get(item.id) : undefined;
+      const matching = operational ?? operationalByKey.get(key);
+      return matching ? { ...item, stockManager: matching.manager ?? '' } : item;
+    });
+    const branchItems = [
+      ...enrichedSavedBranches,
+      ...operationalBranches
+        .filter((branch) =>
+          !savedBranchIds.has(branch.id) &&
+          !savedBranchKeys.has(`${branch.name.trim().toLowerCase()}\u0000${(branch.address ?? '').trim().toLowerCase()}`),
+        )
+        .map((branch) => ({
+          id: branch.id,
+          name: branch.name,
+          address: branch.address ?? '',
+          status: branch.isActive ? 'Active' : 'Inactive',
+          regionId: null,
+          managerIds: [],
+          stockManager: branch.manager ?? '',
+        })),
+    ];
     return {
       organization: {
         id: organization.id,
@@ -200,9 +245,10 @@ export class OrganizationsService {
         updatedAt: organization.updatedAt,
       },
       settings: {
-        ...this.asObject(root.admin as Prisma.JsonValue),
+        ...adminSettings,
+        branches: { ...branchSettings, items: branchItems },
         preferences: {
-          ...this.asObject(this.asObject(root.admin as Prisma.JsonValue).preferences as Prisma.JsonValue),
+          ...this.asObject(adminSettings.preferences as Prisma.JsonValue),
           ...this.asObject(root.financial as Prisma.JsonValue),
         },
       },
@@ -256,22 +302,25 @@ export class OrganizationsService {
       const root = this.asObject(organization.onboardingData);
       const admin = this.asObject(root.admin as Prisma.JsonValue);
       const previousPreferences = this.asObject(admin.preferences as Prisma.JsonValue);
+      const sectionData: Record<string, unknown> = section === 'branches'
+        ? await this.syncStockBranches(tx, actor.organizationId, data)
+        : data;
       const updated = await tx.organization.update({
         where: { id: actor.organizationId },
         data: {
-          ...(section === 'currencies' && typeof data.defaultCurrency === 'string'
-            ? { baseCurrency: data.defaultCurrency }
+          ...(section === 'currencies' && typeof sectionData.defaultCurrency === 'string'
+            ? { baseCurrency: sectionData.defaultCurrency }
             : {}),
           onboardingData: {
             ...root,
             ...(section === 'preferences'
-              ? { financial: { ...this.asObject(root.financial as Prisma.JsonValue), ...data } }
-              : section === 'currencies' && typeof data.defaultCurrency === 'string'
-                ? { financial: { ...this.asObject(root.financial as Prisma.JsonValue), baseCurrency: data.defaultCurrency } }
+              ? { financial: { ...this.asObject(root.financial as Prisma.JsonValue), ...sectionData } }
+              : section === 'currencies' && typeof sectionData.defaultCurrency === 'string'
+                ? { financial: { ...this.asObject(root.financial as Prisma.JsonValue), baseCurrency: sectionData.defaultCurrency } }
               : {}),
             admin: {
               ...admin,
-              [section]: section === 'preferences' ? { ...previousPreferences, ...data } : data,
+              [section]: section === 'preferences' ? { ...previousPreferences, ...sectionData } : sectionData,
             },
           } as Prisma.InputJsonObject,
         },
@@ -287,8 +336,114 @@ export class OrganizationsService {
         `${label} settings updated`,
         `${label} configuration was changed by ${actor.email}.`,
       );
-      return { section, data, updatedAt: updated.updatedAt };
+      return { section, data: sectionData, updatedAt: updated.updatedAt };
     });
+  }
+
+  private async syncStockBranches(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    settings: Record<string, unknown>,
+  ) {
+    const items = Array.isArray(settings.items)
+      ? settings.items.map((item) => ({ ...(item as Record<string, unknown>) }))
+      : [];
+    const branches = await tx.branch.findMany({
+      where: { organizationId },
+      include: { warehouse: true },
+    });
+    const managerIds = [...new Set(items.flatMap((item) =>
+      Array.isArray(item.managerIds)
+        ? item.managerIds.filter((id): id is string => typeof id === 'string')
+        : [],
+    ))];
+    const managers = managerIds.length
+      ? await tx.membership.findMany({
+          where: { organizationId, id: { in: managerIds }, user: { isActive: true } },
+          select: { id: true, user: { select: { firstName: true, lastName: true, email: true } } },
+        })
+      : [];
+    const managerNames = new Map(managers.map((membership) => [
+      membership.id,
+      [membership.user.firstName, membership.user.lastName].filter(Boolean).join(' ') || membership.user.email,
+    ]));
+    let hasDefaultWarehouse = branches.some((branch) => branch.warehouse?.isDefault);
+
+    for (const item of items) {
+      if (typeof item.id !== 'string' || typeof item.name !== 'string') continue;
+      const name = item.name.trim();
+      const address = typeof item.address === 'string' ? item.address.trim() : null;
+      const isActive = item.status !== 'Inactive';
+      const assignedManagers = Array.isArray(item.managerIds)
+        ? item.managerIds.map(String).map((id) => managerNames.get(id)).filter(Boolean).join(', ')
+        : '';
+      // Inventory managers are free-form operational assignments, while managerIds
+      // refer to organization memberships. Preserve the former when no members are assigned.
+      const manager = assignedManagers ||
+        (typeof item.stockManager === 'string' && item.stockManager.trim()
+          ? item.stockManager.trim()
+          : null);
+      const normalizedName = name.toLowerCase();
+      const normalizedAddress = (address ?? '').toLowerCase();
+      const current = branches.find((branch) => branch.id === item.id) ?? branches.find((branch) =>
+        branch.name.trim().toLowerCase() === normalizedName &&
+        (branch.address ?? '').trim().toLowerCase() === normalizedAddress,
+      );
+
+      if (current?.isActive && !isActive && current.warehouse) {
+        if (current.warehouse.isDefault)
+          throw new BadRequestException('Choose another default stock location before marking this branch inactive');
+        const movements = await tx.stockMovement.findMany({
+          where: { organizationId, warehouseId: current.warehouse.id },
+          select: { productId: true, type: true, quantity: true },
+        });
+        const balances = new Map<string, Prisma.Decimal>();
+        for (const movement of movements) {
+          const quantity = ['ISSUE', 'TRANSFER_OUT'].includes(movement.type)
+            ? movement.quantity.neg()
+            : movement.quantity;
+          balances.set(
+            movement.productId,
+            (balances.get(movement.productId) ?? new Prisma.Decimal(0)).add(quantity),
+          );
+        }
+        if ([...balances.values()].some((quantity) => !quantity.isZero()))
+          throw new BadRequestException('Move remaining stock before marking this branch inactive');
+      }
+
+      const code = current?.code ?? `B-${item.id.replaceAll('-', '').toUpperCase()}`;
+      const branch = current
+        ? await tx.branch.update({
+            where: { id: current.id },
+            data: { code, name, address, manager, isActive },
+          })
+        : await tx.branch.create({
+            data: { id: item.id, organizationId, code, name, address, manager, isActive },
+          });
+      const isDefault = current?.warehouse?.isDefault ?? (!hasDefaultWarehouse && isActive);
+      const warehouse = current?.warehouse
+        ? await tx.warehouse.update({
+            where: { id: current.warehouse.id },
+            data: { code: current.warehouse.code, name, address, manager, isActive },
+          })
+        : await tx.warehouse.create({
+            data: {
+              organizationId,
+              branchId: branch.id,
+              code,
+              name,
+              address,
+              manager,
+              isActive,
+              isDefault,
+            },
+          });
+      if (warehouse.isDefault) hasDefaultWarehouse = true;
+      item.id = branch.id;
+      branches.push({ ...branch, warehouse });
+    }
+
+    return { ...settings, items };
   }
 
   users(organizationId: string) {
@@ -876,6 +1031,8 @@ export class OrganizationsService {
       const stateIds = states.map((item) => item.id);
       const regionIds = regions.map((item) => item.id);
       const hierarchical = states.length > 0 || regions.length > 0;
+      if (branches.some((item) => !validId(item.id)))
+        throw new BadRequestException('Every operating location requires a valid id');
       if (hierarchical) {
         if (
           states.some(
@@ -906,16 +1063,19 @@ export class OrganizationsService {
         );
         if (new Set(regionKeys).size !== regionKeys.length)
           throw new ConflictException('Region names must be unique within a state');
-        const validParentIds = hierarchyLevels === 2 ? stateIds : regionIds;
-        if (branches.some((item) => !validId(item.id) || !validParentIds.includes(item.regionId)))
-          throw new BadRequestException(
-            'Every operating location requires a valid parent location',
-          );
       }
+      const validParentIds = hierarchyLevels === 2 ? stateIds : regionIds;
+      if (branches.some((item) => item.regionId !== null && !validParentIds.includes(item.regionId)))
+        throw new BadRequestException(
+          'Every assigned operating location requires a valid parent location',
+        );
       const names = branches.map((item) => (typeof item.name === 'string' ? item.name.trim() : ''));
       if (names.some((name) => !name))
         throw new BadRequestException('Every branch requires a name');
-      if (branches.some((item) => typeof item.address !== 'string' || !item.address.trim()))
+      if (branches.some((item) =>
+        item.regionId !== null &&
+        (typeof item.address !== 'string' || !item.address.trim()),
+      ))
         throw new BadRequestException('Every branch requires an address');
       if (
         branches.some(

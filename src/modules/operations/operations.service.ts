@@ -1038,15 +1038,16 @@ export class OperationsService {
     if (!branch || !branch.warehouse) throw new NotFoundException('Branch not found');
     return this.db.$transaction(async (tx) => {
       const updated = await tx.branch.update({ where: { id }, data: d });
-      await tx.warehouse.update({ where: { id: branch.warehouse!.id }, data: d });
-      return { ...updated, warehouse: { ...branch.warehouse, ...d } };
+      const warehouse = await tx.warehouse.update({ where: { id: branch.warehouse!.id }, data: d });
+      await this.syncSettingsBranch(tx, org, updated);
+      return { ...updated, warehouse };
     });
   }
   async branchStatus(org: string, id: string, isActive: boolean) {
     const branch = await this.db.branch.findFirst({ where: { id, organizationId: org }, include: { warehouse: true } });
     if (!branch || !branch.warehouse) throw new NotFoundException('Branch not found');
     await this.warehouseStatus(org, branch.warehouse.id, isActive);
-    return this.db.branch.update({ where: { id }, data: { isActive }, include: { warehouse: true } });
+    return this.db.branch.findUniqueOrThrow({ where: { id }, include: { warehouse: true } });
   }
   async createWarehouse(org: string, d: WarehouseDto) {
     return this.db.$transaction(async (tx) => {
@@ -1057,6 +1058,7 @@ export class OperationsService {
       const warehouse = await tx.warehouse.create({
         data: { ...d, organizationId: org, branchId: branch.id, isDefault: existingDefault === 0 },
       });
+      await this.syncSettingsBranch(tx, org, branch);
       return { ...warehouse, branch };
     });
   }
@@ -1064,8 +1066,10 @@ export class OperationsService {
     const warehouse = await this.warehouse(org, id);
     return this.db.$transaction(async (tx) => {
       const updated = await tx.warehouse.update({ where: { id }, data: d });
-      if (warehouse.branchId)
-        await tx.branch.update({ where: { id: warehouse.branchId }, data: d });
+      if (warehouse.branchId) {
+        const branch = await tx.branch.update({ where: { id: warehouse.branchId }, data: d });
+        await this.syncSettingsBranch(tx, org, branch);
+      }
       return updated;
     });
   }
@@ -1086,8 +1090,10 @@ export class OperationsService {
     }
     return this.db.$transaction(async (tx) => {
       const updated = await tx.warehouse.update({ where: { id }, data: { isActive } });
-      if (warehouse.branchId)
-        await tx.branch.update({ where: { id: warehouse.branchId }, data: { isActive } });
+      if (warehouse.branchId) {
+        const branch = await tx.branch.update({ where: { id: warehouse.branchId }, data: { isActive } });
+        await this.syncSettingsBranch(tx, org, branch);
+      }
       return updated;
     });
   }
@@ -1509,6 +1515,48 @@ export class OperationsService {
   }
   private dateOnly(value: string) {
     return new Date(`${value.slice(0, 10)}T00:00:00.000Z`);
+  }
+  private async syncSettingsBranch(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    branch: { id: string; name: string; address: string | null; manager: string | null; isActive: boolean },
+  ) {
+    const organization = await tx.organization.findUniqueOrThrow({
+      where: { id: organizationId },
+      select: { onboardingData: true },
+    });
+    const asObject = (value: Prisma.JsonValue | undefined): Prisma.JsonObject =>
+      value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    const root = asObject(organization.onboardingData);
+    const admin = asObject(root.admin);
+    const branchesSettings = asObject(admin.branches);
+    const items = Array.isArray(branchesSettings.items)
+      ? branchesSettings.items.map((item) => asObject(item))
+      : [];
+    const index = items.findIndex((item) => item.id === branch.id);
+    const previous = index >= 0 ? items[index] : { regionId: null, managerIds: [] };
+    const syncedBranch: Prisma.InputJsonObject = {
+      ...previous,
+      id: branch.id,
+      name: branch.name,
+      address: branch.address ?? '',
+      stockManager: branch.manager ?? '',
+      status: branch.isActive ? 'Active' : 'Inactive',
+    };
+    if (index >= 0) items[index] = syncedBranch as Prisma.JsonObject;
+    else items.push(syncedBranch as Prisma.JsonObject);
+    await tx.organization.update({
+      where: { id: organizationId },
+      data: {
+        onboardingData: {
+          ...root,
+          admin: {
+            ...admin,
+            branches: { ...branchesSettings, items },
+          },
+        } as Prisma.InputJsonObject,
+      },
+    });
   }
   private stockMap(
     rows: Array<{
